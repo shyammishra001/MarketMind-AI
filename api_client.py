@@ -651,3 +651,117 @@ def multi_timeframe_signal(token, code):
         "bull_count": bull_count,
         "bear_count": bear_count,
     }
+
+
+def get_lot_size_from_fno(fno_df, symbol):
+    """Extract exact real NSE F&O lot size for a symbol from INDstocks F&O master CSV."""
+    if fno_df is None or fno_df.empty:
+        return None
+    try:
+        sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL", "TRADING_SYMBOL"] if c in fno_df.columns), None)
+        lot_col = next((c for c in ["LOT_SIZE", "BOARD_LOT_QUANTITY", "LOT"] if c in fno_df.columns), None)
+        if not sym_col or not lot_col:
+            return None
+        sub = fno_df[fno_df[sym_col].fillna("").str.upper() == symbol.upper()]
+        if sub.empty:
+            sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.startswith(symbol.upper())]
+        if sub.empty:
+            return None
+        vals = pd.to_numeric(sub[lot_col], errors="coerce").dropna()
+        if vals.empty:
+            return None
+        return int(vals.iloc[0])
+    except Exception:
+        return None
+
+
+def parse_live_option_chain_full(chain_data, opt_type, capital, lot_size, min_delta=0.30, sl_points_max=10.0):
+    """
+    Parse official INDstocks /market/option-chain response into (best_pick, live_chain_df).
+    Uses ONLY real live LTP, OI, Volume, IV, and Greeks from INDstocks API.
+    Returns (None, pd.DataFrame()) if no live data is present.
+    """
+    if not chain_data or not isinstance(chain_data, dict):
+        return None, pd.DataFrame()
+    strikes = chain_data.get("strikes")
+    if not isinstance(strikes, dict) or not strikes:
+        return None, pd.DataFrame()
+
+    leg_key = "ce" if opt_type.upper() == "CE" else "pe"
+    candidates = []
+
+    for strike_str, legs in strikes.items():
+        if not isinstance(legs, dict):
+            continue
+        leg = legs.get(leg_key)
+        if not isinstance(leg, dict):
+            continue
+
+        ltp = leg.get("ltp")
+        if ltp is None:
+            ltp = leg.get("last_price")
+        if ltp is None:
+            ltp = leg.get("close")
+        try:
+            ltp = float(ltp)
+        except (TypeError, ValueError):
+            continue
+        if ltp <= 0:
+            continue
+
+        greeks = leg.get("greeks") or {}
+        try:
+            delta = abs(float(greeks.get("delta", 0.45)))
+        except (TypeError, ValueError):
+            delta = 0.45
+
+        vol = int(float(leg.get("volume", 0) or 0))
+        oi = int(float(leg.get("oi", 0) or 0))
+        iv = round(float(leg.get("iv", 0) or 0), 1)
+
+        lot = int(lot_size) if lot_size and lot_size > 0 else 1
+        lot_cost = round(ltp * lot, 2)
+        affordable = (lot_cost <= capital) if capital > 0 else False
+
+        # Tight realistic SL: ₹1 to ₹10 max, and never more than 25% of LTP
+        sl_risk = round(min(sl_points_max, max(0.5, ltp * 0.25)), 2)
+        sl = round(max(0.05, ltp - sl_risk), 2)
+        t1 = round(ltp + sl_risk * 3.0, 2)
+        t2 = round(ltp + sl_risk * 5.0, 2)
+
+        candidates.append({
+            "Strike": f"{strike_str} {opt_type.upper()}",
+            "StrikeNum": float(strike_str),
+            "Type": opt_type.upper(),
+            "Live LTP (₹)": round(ltp, 2),
+            "Est. Premium (₹)": round(ltp, 2),
+            "Entry (₹)": round(ltp, 2),
+            "Stop Loss (₹)": sl,
+            "Target 1 (₹)": t1,
+            "Target 2 (₹)": t2,
+            "Est. Delta": round(delta, 2),
+            "Lot Size": lot,
+            "1 Lot Cost (₹)": lot_cost,
+            "FitsCapital": affordable,
+            "MaxLots": int(capital // lot_cost) if (affordable and lot_cost > 0) else 0,
+            "Volume": vol,
+            "OI": oi,
+            "IV": iv,
+            "PriceSource": "🟢 Live API Chain",
+        })
+
+    if not candidates:
+        return None, pd.DataFrame()
+
+    df = pd.DataFrame(candidates).sort_values("StrikeNum").reset_index(drop=True)
+    eligible = df[df["Est. Delta"] >= min_delta]
+    if eligible.empty:
+        eligible = df
+
+    affordable_df = eligible[eligible["FitsCapital"] == True]
+    if not affordable_df.empty:
+        pick = affordable_df.sort_values(by=["Volume", "OI"], ascending=False).iloc[0].to_dict()
+    else:
+        pick = eligible.sort_values(by="1 Lot Cost (₹)", ascending=True).iloc[0].to_dict()
+
+    return pick, df

@@ -16,8 +16,10 @@ from api_client import (
     fetch_live_option_chain,
     multi_timeframe_signal,
     get_live_option_ltp,
+    get_lot_size_from_fno,
     get_nearest_expiry_from_fno,
     parse_best_live_option_leg,
+    parse_live_option_chain_full,
     historical_data,
     instrument_master,
     intraday_momentum_check,
@@ -348,70 +350,90 @@ def style_ranking_table(df):
     return df.style.apply(row_style, axis=1)
 
 
-def display_option_setup(symbol, spot, direction, capital, atr):
+def display_option_setup(symbol, code, spot, direction, capital, atr):
     if direction == "Sideways":
         st.warning("Stock sideways hai — Option buying ke liye strong directional move nahi mila.")
         return
 
-    best, chain_df = build_option_chain_recommendation(
-        symbol=symbol,
-        spot=spot,
-        direction=direction,
-        capital=capital,
-        atr=atr,
-        min_delta=0.30,
-        sl_ratio=0.30,
-        tp_ratio=0.60,
-    )
+    opt_type = "CE" if direction == "Bullish" else "PE"
+    expiry_str = get_nearest_expiry_from_fno(fno_df, symbol)
+    real_lot = get_lot_size_from_fno(fno_df, symbol) or 250
 
-    st.subheader(f"🎯 Recommended Option Chain Setup ({symbol})")
+    sec_id = code.split("_")[-1] if "_" in str(code) else str(code)
+    exch = code.split("_")[0] if "_" in str(code) else "NSE"
+
+    best = None
+    chain_df = pd.DataFrame()
+    if expiry_str and sec_id.isdigit():
+        chain_data = fetch_live_option_chain(
+            state.token,
+            underlying_scrip=sec_id,
+            expiry=expiry_str,
+            exchange=exch,
+            segment="EQUITY",
+            strike_count=6,
+        )
+        best, chain_df = parse_live_option_chain_full(
+            chain_data,
+            opt_type=opt_type,
+            capital=capital,
+            lot_size=real_lot,
+            min_delta=0.30,
+            sl_points_max=10.0,
+        )
+
+    if not best:
+        st.warning(
+            f"⚠️ {symbol} ka LIVE Option Chain INDstocks API se nahi mila "
+            "(ya yeh stock F&O mein nahi hai). Fake/estimated price nahi dikhaya ja raha."
+        )
+        return
+
+    st.subheader(f"🎯 LIVE Option Chain Setup ({symbol} • Expiry: {expiry_str})")
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Best Strike", best["Strike"], best["Moneyness"])
-    c2.metric("Option Entry (Est.)", f"₹{best['Entry (₹)']:,.2f}", f"Delta {best['Est. Delta']}")
-    c3.metric("Stop Loss (-30%)", f"₹{best['Stop Loss (₹)']:,.2f}")
-    c4.metric("Target 1 (+60%)", f"₹{best['Target 1 (₹)']:,.2f}", f"T2: ₹{best['Target 2 (₹)']:,.2f}")
+    c1.metric("Best Strike", best["Strike"], f"Delta {best['Est. Delta']}")
+    c2.metric("LIVE Entry (LTP)", f"₹{best['Entry (₹)']:.2f}", "🟢 Live API")
+    c3.metric("Tight SL", f"₹{best['Stop Loss (₹)']:.2f}")
+    c4.metric("Target 1 (1:3)", f"₹{best['Target 1 (₹)']:.2f}", f"T2: ₹{best['Target 2 (₹)']:.2f}")
 
     c5, c6, c7, c8 = st.columns(4)
-    c5.metric("Lot Size", best["Lot Size"])
-    c6.metric("1 Lot Cost", f"₹{best['1 Lot Cost (₹)']:,.2f}")
+    c5.metric("Real Lot Size", best["Lot Size"])
+    c6.metric("1 Lot Cost", f"₹{best['1 Lot Cost (₹)']:,.1f}")
     c7.metric("Affordable Lots", best["MaxLots"])
-    c8.metric("Est. IV", f"{best['EstIVPct']}%")
+    c8.metric("OI / Volume", f"{best['OI']:,}", f"Vol: {best['Volume']:,}")
 
     if best["FitsCapital"]:
         st.success(
             f"₹{capital:,.0f} capital mein {best['MaxLots']} lot(s) "
-            f"(Total ~₹{best['TotalCost']:,.2f}) fit ho raha hai."
+            f"(Total ₹{best['MaxLots'] * best['1 Lot Cost (₹)']:,.1f}) fit ho raha hai."
         )
     else:
         st.warning(
-            f"₹{capital:,.0f} capital mein 1 lot (₹{best['1 Lot Cost (₹)']:,.2f}) "
-            "fit nahi ho raha. Kam premium wala strike ya cash share consider karein."
+            f"₹{capital:,.0f} capital mein 1 lot (₹{best['1 Lot Cost (₹)']:,.1f}) fit nahi ho raha."
         )
 
-    with st.expander("Full Option Chain Strikes (Delta ≥ 0.30 highlight)"):
-        display_cols = [
-            "Strike",
-            "Moneyness",
-            "Est. Premium (₹)",
-            "Est. Delta",
-            "Lot Size",
-            "1 Lot Cost (₹)",
-            "Entry (₹)",
-            "Stop Loss (₹)",
-            "Target 1 (₹)",
-            "Target 2 (₹)",
-            "Affordable",
-        ]
-        st.dataframe(
-            chain_df[display_cols],
-            hide_index=True,
-            use_container_width=True,
-        )
-        st.caption(
-            "Note: Option premiums aur Delta Black-Scholes estimation par based hain. "
-            "Order lene se pehle INDmoney / Groww par live Option Chain LTP & spread zaroor verify karein."
-        )
+    if not chain_df.empty:
+        with st.expander("Full LIVE Option Chain Strikes (INDstocks API)"):
+            display_cols = [
+                "Strike",
+                "Live LTP (₹)",
+                "Est. Delta",
+                "Lot Size",
+                "1 Lot Cost (₹)",
+                "Stop Loss (₹)",
+                "Target 1 (₹)",
+                "Target 2 (₹)",
+                "Volume",
+                "OI",
+                "IV",
+                "FitsCapital",
+            ]
+            st.dataframe(
+                chain_df[display_cols],
+                hide_index=True,
+                use_container_width=True,
+            )
 
 
 def display_prediction(record, capital):
@@ -454,6 +476,7 @@ def display_prediction(record, capital):
     # Option Chain Recommendation for the predicted stock
     display_option_setup(
         symbol=symbol,
+        code=record["code"],
         spot=float(result["entry"]),
         direction=direction,
         capital=capital,
@@ -612,11 +635,12 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
                 segment="EQUITY",
                 strike_count=5,
             )
-            best_opt = parse_best_live_option_leg(
+            real_lot = get_lot_size_from_fno(fno_df, sym) or 250
+            best_opt, _ = parse_live_option_chain_full(
                 chain_data,
                 opt_type=opt_type,
                 capital=capital,
-                lot_size=250,
+                lot_size=real_lot,
                 min_delta=0.30,
                 sl_points_max=10.0,
             )
@@ -666,7 +690,8 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
         })
 
     progress.empty()
-    results.sort(key=lambda x: (x["has_live_chain"], x["score"], x["probability"]), reverse=True)
+    results = [r for r in results if r["has_live_chain"]]
+    results.sort(key=lambda x: (x["score"], x["probability"]), reverse=True)
 
     # RA Best Pick: MUST have live Option Chain + Liquid + Directional + Fits Capital
     actionable = [

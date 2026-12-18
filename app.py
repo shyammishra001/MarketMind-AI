@@ -12,7 +12,10 @@ import database as db
 from api_client import (
     MarketDataError,
     fno_master,
+    fetch_live_option_chain,
     get_live_option_ltp,
+    get_nearest_expiry_from_fno,
+    parse_best_live_option_leg,
     historical_data,
     instrument_master,
     intraday_momentum_check,
@@ -505,15 +508,27 @@ def evaluate_pending():
     return count, failed
 
 
-def scan_moving_stocks(capital, max_scan=12):
+def scan_moving_stocks(capital, universe_mode="F&O Stocks (~200)", max_scan=200):
     """
     Auto-scan liquid NSE F&O stocks for upcoming momentum & suitable option chain.
     Includes liquidity & volume checks so dead/low-movement stocks are flagged or skipped.
     """
-    nse_master = master[master["EXCH"] == "NSE"].copy()
-    candidates = nse_master[
-        nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)
-    ].drop_duplicates("TRADING_SYMBOL").head(max_scan)
+    nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
+    if universe_mode.startswith("Top 15"):
+        candidates = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)].head(max_scan)
+    elif universe_mode.startswith("F&O"):
+        if fno_df is not None and not fno_df.empty:
+            sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL"] if c in fno_df.columns), None)
+            if sym_col:
+                fno_syms = set(fno_df[sym_col].dropna().astype(str).str.upper().str.strip())
+                candidates = nse_master[nse_master["TRADING_SYMBOL"].str.upper().isin(fno_syms)].head(max_scan)
+            else:
+                candidates = nse_master.head(max_scan)
+        else:
+            candidates = nse_master.head(max_scan)
+    else:
+        # Full Indian Equity Master (NSE)
+        candidates = nse_master.head(max_scan)
 
     if candidates.empty:
         return [], None
@@ -554,25 +569,49 @@ def scan_moving_stocks(capital, max_scan=12):
                 atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
             )
 
-            # 3) Match LIVE Option Chain LTP from INDstocks F&O API!
+            # 3) Official INDstocks /market/option-chain API first (live LTP + Greeks + OI)
             opt_type = "CE" if opt_dir == "Bullish" else "PE"
-            live_ltp, exp_str, live_lot, opt_code = get_live_option_ltp(
-                state.token, fno_df, sym, best_opt["StrikeNum"], opt_type
-            )
-            if live_ltp is not None and live_ltp > 0:
-                best_opt["Est. Premium (₹)"] = round(live_ltp, 2)
-                best_opt["Entry (₹)"] = round(live_ltp, 2)
-                best_opt["Stop Loss (₹)"] = round(live_ltp * 0.70, 2)
-                best_opt["Target 1 (₹)"] = round(live_ltp * 1.60, 2)
-                best_opt["Target 2 (₹)"] = round(live_ltp * 1.90, 2)
-                if live_lot:
-                    best_opt["Lot Size"] = live_lot
-                best_opt["1 Lot Cost (₹)"] = round(live_ltp * best_opt["Lot Size"], 2)
-                best_opt["FitsCapital"] = best_opt["1 Lot Cost (₹)"] <= capital
-                best_opt["MaxLots"] = int(capital // best_opt["1 Lot Cost (₹)"]) if best_opt["FitsCapital"] else 0
-                best_opt["PriceSource"] = "🟢 Live LTP"
+            expiry_str = get_nearest_expiry_from_fno(fno_df, sym)
+            chain_pick = None
+            if expiry_str and str(stock["SECURITY_ID"]).isdigit():
+                chain_data = fetch_live_option_chain(
+                    state.token,
+                    underlying_scrip=stock["SECURITY_ID"],
+                    expiry=expiry_str,
+                    exchange=stock["EXCH"],
+                    segment="EQUITY",
+                    strike_count=5,
+                )
+                chain_pick = parse_best_live_option_leg(
+                    chain_data,
+                    opt_type=opt_type,
+                    capital=capital,
+                    lot_size=best_opt["Lot Size"],
+                    min_delta=0.30,
+                    sl_points_max=10.0,
+                )
+
+            if chain_pick:
+                best_opt = chain_pick
             else:
-                best_opt["PriceSource"] = "🟡 Est. (BS)"
+                live_ltp, exp_str, live_lot, opt_code = get_live_option_ltp(
+                    state.token, fno_df, sym, best_opt["StrikeNum"], opt_type
+                )
+                if live_ltp is not None and live_ltp > 0:
+                    best_opt["Est. Premium (₹)"] = round(live_ltp, 2)
+                    best_opt["Entry (₹)"] = round(live_ltp, 2)
+                    sl_risk = round(min(10.0, max(1.0, live_ltp * 0.25)), 2)
+                    best_opt["Stop Loss (₹)"] = round(max(0.05, live_ltp - sl_risk), 2)
+                    best_opt["Target 1 (₹)"] = round(live_ltp + sl_risk * 3.0, 2)
+                    best_opt["Target 2 (₹)"] = round(live_ltp + sl_risk * 5.0, 2)
+                    if live_lot:
+                        best_opt["Lot Size"] = live_lot
+                    best_opt["1 Lot Cost (₹)"] = round(live_ltp * best_opt["Lot Size"], 2)
+                    best_opt["FitsCapital"] = best_opt["1 Lot Cost (₹)"] <= capital
+                    best_opt["MaxLots"] = int(capital // best_opt["1 Lot Cost (₹)"]) if best_opt["FitsCapital"] else 0
+                    best_opt["PriceSource"] = "🟢 Live LTP"
+                else:
+                    best_opt["PriceSource"] = "🟡 Est. (BS)"
 
             # 4) News sentiment cross-check
             news_sent, _ = fetch_news_sentiment(sym)
@@ -654,13 +693,34 @@ if page == "Dashboard (Stock Prediction)":
         key="capital",
     )
 
+    u_col1, u_col2 = st.columns([2, 1])
+    with u_col1:
+        universe_mode = st.selectbox(
+            "📊 Scan Universe (Kitne stocks scan karne hain?)",
+            ["F&O Stocks (~200)", "Full NSE Equity Master", "Top 15 Watchlist"],
+            index=0,
+        )
+    with u_col2:
+        max_scan = st.number_input(
+            "Max Stocks Limit",
+            min_value=10,
+            max_value=500,
+            value=100,
+            step=25,
+            help="Rate-limit se bachne ke liye ek click mein scan hone wale stocks ki limit.",
+        )
+
     # Step 2: Predict button RIGHT BELOW Capital
     if st.button(
         "🚀 Predict Best Moving Stock & Option Chain",
         type="primary",
         use_container_width=True,
     ):
-        scan_results, top_pick = scan_moving_stocks(capital=capital, max_scan=12)
+        scan_results, top_pick = scan_moving_stocks(
+            capital=capital,
+            universe_mode=universe_mode,
+            max_scan=int(max_scan),
+        )
         state.scan_results = scan_results
         state.top_pick = top_pick
         if top_pick:

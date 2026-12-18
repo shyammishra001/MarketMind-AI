@@ -386,3 +386,139 @@ def intraday_momentum_check(token, code):
         }
     except Exception:
         return None
+
+
+def fetch_live_option_chain(token, underlying_scrip, expiry, exchange="NSE", segment="EQUITY", strike_count=5):
+    """
+    Official INDstocks Option Chain API:
+    GET /market/option-chain?exchange=NSE&segment=EQUITY&underlying-scrip=2885&expiry=YYYY-MM-DD&strike_count=5
+    Returns dict with spot/strikes/ce/pe live prices, OI, volume, IV, and Greeks (delta, gamma, theta, vega).
+    """
+    try:
+        resp = request_data(
+            token,
+            "/market/option-chain",
+            {
+                "exchange": exchange,
+                "segment": segment,
+                "underlying-scrip": str(underlying_scrip),
+                "expiry": str(expiry),
+                "strike_count": int(strike_count),
+            },
+        )
+        payload = resp.json()
+        if payload.get("success") is False:
+            return None
+        return payload.get("data", payload)
+    except Exception:
+        return None
+
+
+def get_nearest_expiry_from_fno(fno_df, symbol):
+    """Extract nearest upcoming YYYY-MM-DD expiry for a stock from F&O instruments CSV."""
+    if fno_df is None or fno_df.empty:
+        return None
+    try:
+        sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL", "TRADING_SYMBOL"] if c in fno_df.columns), None)
+        exp_col = next((c for c in ["EXPIRY_DATE", "EXPIRY"] if c in fno_df.columns), None)
+        if not sym_col or not exp_col:
+            return None
+        sub = fno_df[fno_df[sym_col].fillna("").str.upper() == symbol.upper()]
+        if sub.empty:
+            sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.contains(symbol.upper(), regex=False)]
+        if sub.empty:
+            return None
+        exps = pd.to_datetime(sub[exp_col], errors="coerce").dropna()
+        today = pd.Timestamp(datetime.now(IST).date())
+        future = exps[exps >= today].sort_values()
+        if future.empty:
+            return None
+        return future.iloc[0].strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def parse_best_live_option_leg(chain_data, opt_type, capital, lot_size, min_delta=0.30, sl_points_max=10.0):
+    """
+    Parse official INDstocks /market/option-chain response (`strikes` dict keyed by strike price),
+    filter for live price > 0 and delta >= min_delta, pick capital-fitting strike,
+    and compute tight Stop Loss (<= ₹10) + max targets.
+    """
+    if not chain_data or not isinstance(chain_data, dict):
+        return None
+    strikes = chain_data.get("strikes")
+    if not isinstance(strikes, dict) or not strikes:
+        return None
+
+    leg_key = "ce" if opt_type.upper() == "CE" else "pe"
+    candidates = []
+
+    for strike_str, legs in strikes.items():
+        if not isinstance(legs, dict):
+            continue
+        leg = legs.get(leg_key)
+        if not isinstance(leg, dict):
+            continue
+
+        ltp = leg.get("ltp") or leg.get("last_price") or leg.get("close")
+        try:
+            ltp = float(ltp)
+        except (TypeError, ValueError):
+            continue
+        if ltp <= 0:
+            continue
+
+        greeks = leg.get("greeks") or {}
+        try:
+            delta = abs(float(greeks.get("delta", 0.45)))
+        except (TypeError, ValueError):
+            delta = 0.45
+
+        vol = leg.get("volume", 0) or 0
+        oi = leg.get("oi", 0) or 0
+        iv = leg.get("iv", 0) or 0
+
+        lot_cost = round(ltp * lot_size, 2)
+        affordable = (lot_cost <= capital) if capital > 0 else False
+
+        # Tight SL (min ₹1, max ₹10, capped at 25% of LTP)
+        sl_risk = round(min(sl_points_max, max(1.0, ltp * 0.25)), 2)
+        sl = round(max(0.05, ltp - sl_risk), 2)
+        t1 = round(ltp + sl_risk * 3.0, 2)
+        t2 = round(ltp + sl_risk * 5.0, 2)
+
+        candidates.append({
+            "Strike": f"{strike_str} {opt_type.upper()}",
+            "StrikeNum": float(strike_str),
+            "Type": opt_type.upper(),
+            "Est. Premium (₹)": round(ltp, 2),
+            "Entry (₹)": round(ltp, 2),
+            "Stop Loss (₹)": sl,
+            "Target 1 (₹)": t1,
+            "Target 2 (₹)": t2,
+            "Est. Delta": round(delta, 2),
+            "Lot Size": lot_size,
+            "1 Lot Cost (₹)": lot_cost,
+            "FitsCapital": affordable,
+            "MaxLots": int(capital // lot_cost) if (affordable and lot_cost > 0) else 0,
+            "Volume": int(vol),
+            "OI": int(oi),
+            "IV": round(float(iv), 1),
+            "PriceSource": "🟢 Live API Chain",
+        })
+
+    if not candidates:
+        return None
+
+    df = pd.DataFrame(candidates)
+    eligible = df[df["Est. Delta"] >= min_delta]
+    if eligible.empty:
+        eligible = df
+
+    affordable_df = eligible[eligible["FitsCapital"] == True]
+    if not affordable_df.empty:
+        pick = affordable_df.sort_values(by=["Volume", "OI"], ascending=False).iloc[0].to_dict()
+    else:
+        pick = eligible.sort_values(by="1 Lot Cost (₹)", ascending=True).iloc[0].to_dict()
+
+    return pick

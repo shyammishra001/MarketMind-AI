@@ -89,7 +89,6 @@ def instrument_master(token):
         df = df.dropna(subset=list(required)).copy()
 
         df["EXCH"] = df["EXCH"].str.strip().str.upper()
-
         df = df[df["EXCH"].isin(["NSE", "BSE"])].copy()
 
         df["SECURITY_ID"] = (
@@ -98,7 +97,6 @@ def instrument_master(token):
         )
 
         df = df[df["SECURITY_ID"].str.fullmatch(r"\d+")]
-
         df["CODE"] = df["EXCH"] + "_" + df["SECURITY_ID"]
 
         if "CUSTOM_SYMBOL" in df:
@@ -127,6 +125,25 @@ def instrument_master(token):
         raise MarketDataError(
             "Stock master list sahi format mein nahi mili."
         )
+
+
+def fno_master(token):
+    """Fetch F&O instruments master for live Option Chain lookup."""
+    try:
+        response = request_data(
+            token,
+            "/market/instruments",
+            {"source": "fno"},
+        )
+        df = pd.read_csv(
+            BytesIO(response.content),
+            dtype=str,
+            low_memory=False,
+        )
+        df.columns = df.columns.str.strip().str.upper()
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 
 def candles(token, code, start, end, interval="1day"):
@@ -196,7 +213,6 @@ def historical_data(token, code):
 
     frames = []
 
-    # Split the request into smaller historical ranges.
     while start < end:
         stop = min(start + timedelta(days=180), end)
         part = candles(token, code, start, stop)
@@ -216,7 +232,6 @@ def historical_data(token, code):
         .reset_index(drop=True)
     )
 
-    # Exclude today's candle to avoid incomplete daily data.
     df = df[df["Time"].dt.date < end.date()].copy()
 
     if len(df) < 100:
@@ -244,3 +259,23 @@ def latest_minute(token, code):
         )
 
     return df.iloc[-1]
+
+
+def fetch_option_chain_quotes(token, option_codes):
+    """Batch fetch LTP / quotes for option contracts if supported by INDstocks."""
+    if not option_codes:
+        return {}
+    try:
+        # INDstocks supports comma-separated scrip-codes for historical/latest or quote endpoint
+        results = {}
+        now = datetime.now(IST)
+        for code in option_codes[:10]:
+            try:
+                c = candles(token, code, now - timedelta(days=2), now, "1minute")
+                if not c.empty:
+                    results[code] = float(c.iloc[-1]["Close"])
+            except Exception:
+                continue
+        return results
+    except Exception:
+        return {}

@@ -17,6 +17,10 @@ from api_client import (
 
 from indicators import add_indicators
 from learning_engine import predict
+from option_engine import (
+    TOP_FNO_WATCHLIST,
+    build_option_chain_recommendation,
+)
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -54,6 +58,7 @@ if not check_session():
 
     with center:
         st.title("MarketMind AI")
+        st.caption("Stock Momentum Scanner • Option Chain Finder • Entry / SL / Target")
 
         with st.form("login", clear_on_submit=True):
             token = st.text_input(
@@ -109,11 +114,11 @@ with st.sidebar:
         + expiry.strftime("%d %b %Y, %I:%M %p")
     )
 
+    # Stock Prediction is now FIRST (Dashboard) page!
     page = st.radio(
         "Menu",
         [
-            "Dashboard",
-            "Stock Prediction",
+            "Dashboard (Stock Prediction)",
             "Search History",
             "Performance",
         ],
@@ -138,7 +143,7 @@ try:
     master = state.master
 
 except MarketDataError as error:
-    st.error(str(error))
+    st.error(error)
     st.stop()
 
 
@@ -206,7 +211,7 @@ def display_chart(df):
         )
 
     fig.update_layout(
-        height=450,
+        height=420,
         xaxis_rangeslider_visible=False,
         margin=dict(l=10, r=10, t=20, b=10),
     )
@@ -214,13 +219,79 @@ def display_chart(df):
     st.plotly_chart(fig, use_container_width=True)
 
 
-def display_prediction(record):
+def display_option_setup(symbol, spot, direction, capital, atr):
+    if direction == "Sideways":
+        st.warning("Stock sideways hai — Option buying ke liye strong directional move nahi mila.")
+        return
+
+    best, chain_df = build_option_chain_recommendation(
+        symbol=symbol,
+        spot=spot,
+        direction=direction,
+        capital=capital,
+        atr=atr,
+        min_delta=0.30,
+        sl_ratio=0.30,
+        tp_ratio=0.60,
+    )
+
+    st.subheader(f"🎯 Recommended Option Chain Setup ({symbol})")
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Best Strike", best["Strike"], best["Moneyness"])
+    c2.metric("Option Entry (Est.)", f"₹{best['Entry (₹)']:,.2f}", f"Delta {best['Est. Delta']}")
+    c3.metric("Stop Loss (-30%)", f"₹{best['Stop Loss (₹)']:,.2f}")
+    c4.metric("Target 1 (+60%)", f"₹{best['Target 1 (₹)']:,.2f}", f"T2: ₹{best['Target 2 (₹)']:,.2f}")
+
+    c5, c6, c7, c8 = st.columns(4)
+    c5.metric("Lot Size", best["Lot Size"])
+    c6.metric("1 Lot Cost", f"₹{best['1 Lot Cost (₹)']:,.2f}")
+    c7.metric("Affordable Lots", best["MaxLots"])
+    c8.metric("Est. IV", f"{best['EstIVPct']}%")
+
+    if best["FitsCapital"]:
+        st.success(
+            f"₹{capital:,.0f} capital mein {best['MaxLots']} lot(s) "
+            f"(Total ~₹{best['TotalCost']:,.2f}) fit ho raha hai."
+        )
+    else:
+        st.warning(
+            f"₹{capital:,.0f} capital mein 1 lot (₹{best['1 Lot Cost (₹)']:,.2f}) "
+            "fit nahi ho raha. Kam premium wala strike ya cash share consider karein."
+        )
+
+    with st.expander("Full Option Chain Strikes (Delta ≥ 0.30 highlight)"):
+        display_cols = [
+            "Strike",
+            "Moneyness",
+            "Est. Premium (₹)",
+            "Est. Delta",
+            "Lot Size",
+            "1 Lot Cost (₹)",
+            "Entry (₹)",
+            "Stop Loss (₹)",
+            "Target 1 (₹)",
+            "Target 2 (₹)",
+            "Affordable",
+        ]
+        st.dataframe(
+            chain_df[display_cols],
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.caption(
+            "Note: Option premiums aur Delta Black-Scholes estimation par based hain. "
+            "Order lene se pehle INDmoney / Groww par live Option Chain LTP & spread zaroor verify karein."
+        )
+
+
+def display_prediction(record, capital):
     result = record["result"]
     df = record["data"]
     latest = df.iloc[-1]
+    symbol = record["symbol"]
 
     st.subheader(record["label"])
-
     price_panel(record["code"])
 
     st.caption(
@@ -229,105 +300,70 @@ def display_prediction(record):
         + " ka completed daily candle."
     )
 
-    st.subheader("Next Trading Session Forecast")
-
     direction = result["direction"]
-
     if direction == "Bullish":
-        st.success("Probable Up Move")
+        st.success(f"Probable Up Move (Bullish) — {result['probability']}%")
     elif direction == "Bearish":
-        st.error("Probable Down Move")
+        st.error(f"Probable Down Move (Bearish) — {result['probability']}%")
     else:
-        st.warning("Sideways movement ka chance hai.")
+        st.warning(f"Sideways movement ka chance hai — {result['probability']}%")
 
     a, b, c = st.columns(3)
-
     a.metric("Bullish", f"{result['bullish']}%")
     b.metric("Bearish", f"{result['bearish']}%")
     c.metric("Sideways", f"{result['sideways']}%")
 
-    st.caption(
-        "Yeh historical similar patterns ka result hai. "
-        "Guaranteed prediction nahi hai."
-    )
-
     st.info(result["reason"])
 
-    if result["direction"] != "Sideways":
+    if direction != "Sideways":
         a, b, c, d = st.columns(4)
-
-        a.metric("Reference", f"₹{result['entry']:.2f}")
-        b.metric("Stop Loss", f"₹{result['stop_loss']:.2f}")
+        a.metric("Stock Entry", f"₹{result['entry']:.2f}")
+        b.metric("Stock SL", f"₹{result['stop_loss']:.2f}")
         c.metric("Target 1", f"₹{result['target1']:.2f}")
         d.metric("Target 2", f"₹{result['target2']:.2f}")
 
-        st.caption(
-            "Reference price par theoretical risk reward "
-            "1:2 aur 1:3 hai. Actual entry alag ho sakti hai."
-        )
-
-        if result["direction"] == "Bullish":
-            st.warning(
-                f"₹{result['stop_loss']:.2f} ke neeche "
-                "bullish setup invalid ho jayega."
-            )
-        else:
-            st.warning(
-                f"₹{result['stop_loss']:.2f} ke upar "
-                "bearish setup invalid ho jayega."
-            )
-
-    st.subheader("Technical Analysis")
-
-    fields = {
-        "Previous close": "Close",
-        "Previous high": "High",
-        "Previous low": "Low",
-        "RSI": "RSI",
-        "EMA 9": "EMA9",
-        "EMA 21": "EMA21",
-        "EMA 50": "EMA50",
-        "Volume": "Volume",
-        "Volume ratio": "VolumeRatio",
-        "ATR": "ATR",
-        "Support 1": "Support1",
-        "Support 2": "Support2",
-        "Resistance 1": "Resistance1",
-        "Resistance 2": "Resistance2",
-        "Pivot": "Pivot",
-        "CPR low": "CPRLow",
-        "CPR high": "CPRHigh",
-        "52 week high": "High52",
-        "52 week low": "Low52",
-        "52 week high distance (%)": "HighDistance",
-        "52 week low distance (%)": "LowDistance",
-    }
-
-    table = []
-
-    for label, field in fields.items():
-        value = latest[field]
-
-        table.append({
-            "Indicator": label,
-            "Value": (
-                f"{value:,.2f}"
-                if pd.notna(value)
-                else "Available nahi hai"
-            ),
-        })
-
-    st.dataframe(
-        pd.DataFrame(table),
-        hide_index=True,
-        use_container_width=True,
+    # Option Chain Recommendation for the predicted stock
+    display_option_setup(
+        symbol=symbol,
+        spot=float(result["entry"]),
+        direction=direction,
+        capital=capital,
+        atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
     )
+
+    # Cash share calculation
+    price = result["entry"]
+    qty = int(capital // price) if price > 0 else 0
+    with st.expander("Cash Equity Capital Calculation"):
+        st.metric("Maximum Cash Shares", qty)
+        st.metric("Reference Cost", f"₹{qty * price:,.2f}")
+
+    with st.expander("Technical Indicators Table"):
+        fields = {
+            "Previous close": "Close",
+            "Previous high": "High",
+            "Previous low": "Low",
+            "RSI": "RSI",
+            "EMA 9": "EMA9",
+            "EMA 21": "EMA21",
+            "EMA 50": "EMA50",
+            "Volume": "Volume",
+            "Volume ratio": "VolumeRatio",
+            "ATR": "ATR",
+            "Support 1": "Support1",
+            "Resistance 1": "Resistance1",
+            "Pivot": "Pivot",
+        }
+        table = [
+            {
+                "Indicator": label,
+                "Value": f"{latest[field]:,.2f}" if pd.notna(latest[field]) else "N/A",
+            }
+            for label, field in fields.items()
+        ]
+        st.dataframe(pd.DataFrame(table), hide_index=True, use_container_width=True)
 
     display_chart(df)
-
-    st.success(
-        "Search, prediction aur market data save ho gaya."
-    )
 
 
 def evaluate_pending():
@@ -345,122 +381,175 @@ def evaluate_pending():
     return count, failed
 
 
-if page == "Dashboard":
-    st.title("Market Dashboard")
+def scan_moving_stocks(capital, max_scan=10):
+    """Auto-scan liquid NSE F&O stocks for upcoming momentum & suitable option chain."""
+    nse_master = master[master["EXCH"] == "NSE"].copy()
+    candidates = nse_master[
+        nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)
+    ].drop_duplicates("TRADING_SYMBOL").head(max_scan)
 
+    if candidates.empty:
+        return [], None
+
+    results = []
+    progress = st.progress(0, text="High-momentum stocks scan ho rahe hain...")
+
+    total = len(candidates)
+    for idx, (_, stock) in enumerate(candidates.iterrows()):
+        sym = stock["TRADING_SYMBOL"]
+        progress.progress((idx + 1) / total, text=f"Checking {sym} ({idx + 1}/{total})...")
+        try:
+            df = historical_data(state.token, stock["CODE"])
+            df = add_indicators(df)
+            res = predict(df)
+            latest = df.iloc[-1]
+
+            best_opt, _ = build_option_chain_recommendation(
+                symbol=sym,
+                spot=float(res["entry"]),
+                direction=res["direction"] if res["direction"] != "Sideways" else "Bullish",
+                capital=capital,
+                atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
+            )
+
+            # Momentum score: probability + volume boost + affordable option bonus
+            vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 1.0
+            dir_bonus = 20 if res["direction"] in ("Bullish", "Bearish") else 0
+            fit_bonus = 15 if best_opt["FitsCapital"] else 0
+            score = res["probability"] + min(vol_ratio * 10, 20) + dir_bonus + fit_bonus
+
+            results.append({
+                "score": score,
+                "symbol": sym,
+                "label": stock["LABEL"],
+                "code": stock["CODE"],
+                "result": res,
+                "data": df,
+                "best_option": best_opt,
+                "vol_ratio": round(vol_ratio, 2),
+                "rsi": round(float(latest["RSI"]), 1) if pd.notna(latest["RSI"]) else 50.0,
+            })
+        except Exception:
+            continue
+
+    progress.empty()
+    results.sort(key=lambda x: x["score"], reverse=True)
+    return results, (results[0] if results else None)
+
+
+# ============================================================
+# PAGE 1: DASHBOARD (STOCK PREDICTION + CAPITAL AUTO-SCAN)
+# ============================================================
+if page == "Dashboard (Stock Prediction)":
+    st.title("MarketMind AI — Dashboard & Prediction")
+
+    # Quick stats bar at the top
     records = db.history()
-
-    completed = records[
-        records["status"] == "EVALUATED"
-    ]
-
-    col1, col2, col3, col4 = st.columns(4)
-
-    col1.metric("Total Searches", len(records))
-
-    col2.metric(
-        "Predictions",
-        len(records[records["direction"].notna()]),
-    )
-
-    col3.metric("Evaluated", len(completed))
-
+    completed = records[records["status"] == "EVALUATED"]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Searches", len(records))
+    k2.metric("Predictions", len(records[records["direction"].notna()]))
+    k3.metric("Evaluated", len(completed))
     if len(completed):
-        accuracy = completed["correct"].astype(float).mean()
-        col4.metric("Direction Accuracy", f"{accuracy:.1%}")
+        acc = completed["correct"].astype(float).mean()
+        k4.metric("Accuracy", f"{acc:.1%}")
     else:
-        col4.metric("Direction Accuracy", "N/A")
+        k4.metric("Accuracy", "N/A")
 
-    st.subheader("Recent Searches")
+    st.divider()
 
-    if records.empty:
-        st.info(
-            "Abhi koi search nahi hai. "
-            "Stock Prediction mein pehli search karein."
-        )
-    else:
-        st.dataframe(
-            records[
-                [
-                    "created_at",
-                    "symbol",
-                    "exchange",
-                    "direction",
-                    "probability",
-                    "status",
-                ]
-            ].head(15),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-    if "last_prediction" in state:
-        st.subheader("Last Selected Stock")
-        price_panel(state.last_prediction["code"])
-
-
-elif page == "Stock Prediction":
-    st.title("Stock Prediction")
-
+    # Step 1: Capital Input
     capital = st.number_input(
-        "Capital (₹)",
-        min_value=0,
+        "💰 Apna Capital Dalein (₹)",
+        min_value=500,
         value=5000,
         step=1000,
         key="capital",
     )
 
+    # Step 2: Predict button RIGHT BELOW Capital
+    if st.button(
+        "🚀 Predict Best Moving Stock & Option Chain",
+        type="primary",
+        use_container_width=True,
+    ):
+        scan_results, top_pick = scan_moving_stocks(capital=capital, max_scan=10)
+        state.scan_results = scan_results
+        if top_pick:
+            state.last_prediction = {
+                "result": top_pick["result"],
+                "data": top_pick["data"],
+                "label": top_pick["label"],
+                "code": top_pick["code"],
+                "symbol": top_pick["symbol"],
+            }
+            # Save top pick to DB
+            try:
+                stock_row = master[master["CODE"] == top_pick["code"]].iloc[0]
+                sid = db.start_search(stock_row, capital)
+                db.save_prediction(sid, top_pick["code"], top_pick["data"], top_pick["result"])
+            except Exception:
+                pass
+        else:
+            st.error("Abhi koi F&O stock scan nahi ho paya. Token ya market connection check karein.")
+
+    # Show scan summary table if available
+    if state.get("scan_results"):
+        st.subheader("🔥 Scanned Momentum Stocks Ranking")
+        rows = []
+        for item in state.scan_results:
+            opt = item["best_option"]
+            rows.append({
+                "Stock": item["symbol"],
+                "Direction": item["result"]["direction"],
+                "Prob %": item["result"]["probability"],
+                "Spot (₹)": item["result"]["entry"],
+                "Vol Ratio": item["vol_ratio"],
+                "RSI": item["rsi"],
+                "Option Strike": opt["Strike"],
+                "Est. Prem (₹)": opt["Est. Premium (₹)"],
+                "1 Lot Cost (₹)": opt["1 Lot Cost (₹)"],
+                "Entry / SL / T1": f"{opt['Entry (₹)']} / {opt['Stop Loss (₹)']} / {opt['Target 1 (₹)']}",
+                "Fits Capital": "✅ Yes" if opt["FitsCapital"] else "❌ No",
+            })
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+    st.divider()
+
+    # Step 3: Manual Stock Finder BELOW Predict
+    st.subheader("🔍 Stock Find Karein (Manual Search)")
     selected = st.selectbox(
         "Stock name ya symbol search karein",
         master["LABEL"].tolist(),
         index=None,
-        placeholder="Stock select karein",
+        placeholder="Stock select karein (e.g., RELIANCE, SBIN, TATAMOTORS)",
     )
 
     if st.button(
-        "Search & Predict",
-        type="primary",
+        "Search & Predict Selected Stock",
         use_container_width=True,
     ):
         if selected is None:
             st.warning("Pehle stock select karein.")
-
         else:
-            stock = master[
-                master["LABEL"] == selected
-            ].iloc[0]
-
+            stock = master[master["LABEL"] == selected].iloc[0]
             state.pop("last_prediction", None)
-
             search_id = db.start_search(stock, capital)
 
             try:
-                with st.spinner(
-                    "Historical data analyse ho raha hai..."
-                ):
-                    df = historical_data(
-                        state.token,
-                        stock["CODE"],
-                    )
-
+                with st.spinner("Historical data aur Option Chain analyse ho raha hai..."):
+                    df = historical_data(state.token, stock["CODE"])
                     db.evaluate(stock["CODE"], df)
-
                     df = add_indicators(df)
-
                     result = predict(df)
-
-                    db.save_prediction(
-                        search_id,
-                        stock["CODE"],
-                        df,
-                        result,
-                    )
+                    db.save_prediction(search_id, stock["CODE"], df, result)
 
                     state.last_prediction = {
                         "result": result,
                         "data": df,
                         "label": selected,
                         "code": stock["CODE"],
+                        "symbol": stock["TRADING_SYMBOL"],
                     }
 
             except (MarketDataError, ValueError) as error:
@@ -468,47 +557,22 @@ elif page == "Stock Prediction":
                 st.error(str(error))
 
             except Exception:
-                message = (
-                    "Analysis ya database save nahi hua."
-                )
-
+                message = "Analysis ya database save nahi hua."
                 try:
                     db.fail_search(search_id, message)
                 except Exception:
                     pass
-
                 st.error(message)
 
+    # Display active prediction (either auto-scanned top pick or manually selected stock)
     if "last_prediction" in state:
-        record = state.last_prediction
-
-        if record["label"] == selected:
-            display_prediction(record)
-
-            price = record["result"]["entry"]
-            quantity = int(capital // price)
-
-            st.subheader("Capital Calculation")
-
-            st.metric("Maximum cash shares", quantity)
-
-            st.metric(
-                "Reference cost",
-                f"₹{quantity * price:,.2f}",
-            )
-
-            st.caption(
-                "Yeh sirf cash share calculation hai. "
-                "Brokerage aur taxes included nahi hain."
-            )
-
-            if quantity == 0:
-                st.warning(
-                    "Selected capital mein ek share bhi "
-                    "fit nahi ho raha."
-                )
+        st.divider()
+        display_prediction(state.last_prediction, capital)
 
 
+# ============================================================
+# PAGE 2: SEARCH HISTORY
+# ============================================================
 elif page == "Search History":
     st.title("Search History")
 
@@ -516,7 +580,6 @@ elif page == "Search History":
 
     if records.empty:
         st.info("Abhi koi search record nahi hai.")
-
     else:
         query = st.text_input("Stock filter").strip()
 
@@ -544,6 +607,9 @@ elif page == "Search History":
         )
 
 
+# ============================================================
+# PAGE 3: PERFORMANCE
+# ============================================================
 elif page == "Performance":
     st.title("Prediction Performance")
 
@@ -557,36 +623,22 @@ elif page == "Performance":
         st.success(f"{checked} stocks check hue.")
 
         if failed:
-            st.warning(
-                f"{failed} stocks ka data nahi mila."
-            )
+            st.warning(f"{failed} stocks ka data nahi mila.")
 
     records = db.history()
-
-    completed = records[
-        records["status"] == "EVALUATED"
-    ].copy()
+    completed = records[records["status"] == "EVALUATED"].copy()
 
     if completed.empty:
-        st.info(
-            "Abhi evaluated predictions available nahi hain."
-        )
-
+        st.info("Abhi evaluated predictions available nahi hain.")
     else:
-        # Avoid counting repeated identical forecasts
-        # as independent observations.
         completed = completed.drop_duplicates(
             subset=["code", "base_date", "direction"]
         )
 
         total = len(completed)
-
-        correct = int(
-            completed["correct"].astype(float).sum()
-        )
+        correct = int(completed["correct"].astype(float).sum())
 
         a, b, c = st.columns(3)
-
         a.metric("Evaluated", total)
         b.metric("Correct", correct)
         c.metric("Accuracy", f"{correct / total:.1%}")
@@ -596,25 +648,12 @@ elif page == "Performance":
             .agg(["count", "mean"])
             .reset_index()
         )
+        summary["mean"] = (summary["mean"].astype(float) * 100).round(2)
+        summary.columns = ["Direction", "Predictions", "Accuracy %"]
 
-        summary["mean"] = (
-            summary["mean"].astype(float) * 100
-        ).round(2)
-
-        summary.columns = [
-            "Direction",
-            "Predictions",
-            "Accuracy %",
-        ]
-
-        st.dataframe(
-            summary,
-            hide_index=True,
-            use_container_width=True,
-        )
+        st.dataframe(summary, hide_index=True, use_container_width=True)
 
         st.subheader("Prediction vs Actual Result")
-
         st.dataframe(
             completed[
                 [
@@ -631,9 +670,4 @@ elif page == "Performance":
             ],
             hide_index=True,
             use_container_width=True,
-        )
-
-        st.caption(
-            "Accuracy profit ke barabar nahi hoti. "
-            "Charges aur actual execution alag hote hain."
         )

@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta
+import json
+import os
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -24,6 +26,7 @@ from option_engine import (
 
 
 IST = ZoneInfo("Asia/Kolkata")
+SESSION_FILE = ".marketmind_session.json"
 
 st.set_page_config(
     page_title="MarketMind AI",
@@ -38,13 +41,63 @@ def now():
     return datetime.now(IST)
 
 
+def save_local_session(token, login_time):
+    """Save token locally so browser hard refresh does not log out for 24 hours."""
+    try:
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "token": token,
+                    "login_time": login_time.isoformat(),
+                },
+                f,
+            )
+    except Exception:
+        pass
+
+
+def load_local_session():
+    """Restore saved token after browser refresh if within 24 hours."""
+    if not os.path.exists(SESSION_FILE):
+        return False
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        token = data.get("token", "").strip()
+        login_time = datetime.fromisoformat(data.get("login_time", ""))
+        if not token:
+            return False
+        if login_time.tzinfo is None:
+            login_time = login_time.replace(tzinfo=IST)
+        if now() < login_time + timedelta(hours=24):
+            state.token = token
+            state.login_time = login_time
+            return True
+        else:
+            clear_local_session()
+            return False
+    except Exception:
+        return False
+
+
+def clear_local_session():
+    try:
+        if os.path.exists(SESSION_FILE):
+            os.remove(SESSION_FILE)
+    except Exception:
+        pass
+
+
 def logout():
+    clear_local_session()
     state.clear()
 
 
 def check_session():
-    if "login_time" not in state:
-        return False
+    if "token" not in state or "login_time" not in state:
+        # Try restoring from persistent local session file after refresh
+        if not load_local_session():
+            return False
 
     if now() >= state.login_time + timedelta(hours=24):
         logout()
@@ -74,10 +127,13 @@ if not check_session():
 
         if submitted:
             try:
-                validate_token(token.strip())
+                clean_token = token.strip()
+                validate_token(clean_token)
 
-                state.token = token.strip()
-                state.login_time = now()
+                login_dt = now()
+                state.token = clean_token
+                state.login_time = login_dt
+                save_local_session(clean_token, login_dt)
 
                 st.rerun()
 
@@ -100,7 +156,7 @@ except Exception:
 with st.sidebar:
     st.title("MarketMind AI")
 
-    st.success("Login verified")
+    st.success("Login verified (24h auto-saved)")
 
     st.caption(
         "Login: "
@@ -114,7 +170,6 @@ with st.sidebar:
         + expiry.strftime("%d %b %Y, %I:%M %p")
     )
 
-    # Stock Prediction is now FIRST (Dashboard) page!
     page = st.radio(
         "Menu",
         [
@@ -219,6 +274,34 @@ def display_chart(df):
     st.plotly_chart(fig, use_container_width=True)
 
 
+def style_ranking_table(df):
+    """
+    Color rows based on Direction & Probability %:
+    - Bullish (CE): Green rgba(0, 200, 83, alpha)
+    - Bearish (PE): Red rgba(255, 59, 48, alpha)
+    - Sideways: Neutral gray
+    Alpha = Probability % / 100 (100% = full solid color, 0% = fully transparent)
+    """
+    def row_style(row):
+        direction = str(row.get("Direction", ""))
+        prob = float(row.get("Prob %", 0) or 0)
+        alpha = max(0.0, min(1.0, prob / 100.0))
+
+        if direction == "Bullish":
+            bg = f"rgba(0, 200, 83, {alpha:.2f})"
+            fg = "#ffffff" if alpha > 0.55 else "#111111"
+        elif direction == "Bearish":
+            bg = f"rgba(255, 59, 48, {alpha:.2f})"
+            fg = "#ffffff" if alpha > 0.55 else "#111111"
+        else:
+            bg = f"rgba(140, 140, 140, {alpha * 0.25:.2f})"
+            fg = "#222222"
+
+        return [f"background-color: {bg}; color: {fg}; font-weight: 500;" for _ in row]
+
+    return df.style.apply(row_style, axis=1)
+
+
 def display_option_setup(symbol, spot, direction, capital, atr):
     if direction == "Sideways":
         st.warning("Stock sideways hai — Option buying ke liye strong directional move nahi mila.")
@@ -302,15 +385,15 @@ def display_prediction(record, capital):
 
     direction = result["direction"]
     if direction == "Bullish":
-        st.success(f"Probable Up Move (Bullish) — {result['probability']}%")
+        st.success(f"Probable Up Move (Bullish / CE) — {result['probability']}%")
     elif direction == "Bearish":
-        st.error(f"Probable Down Move (Bearish) — {result['probability']}%")
+        st.error(f"Probable Down Move (Bearish / PE) — {result['probability']}%")
     else:
         st.warning(f"Sideways movement ka chance hai — {result['probability']}%")
 
     a, b, c = st.columns(3)
-    a.metric("Bullish", f"{result['bullish']}%")
-    b.metric("Bearish", f"{result['bearish']}%")
+    a.metric("Bullish (CE)", f"{result['bullish']}%")
+    b.metric("Bearish (PE)", f"{result['bearish']}%")
     c.metric("Sideways", f"{result['sideways']}%")
 
     st.info(result["reason"])
@@ -381,8 +464,11 @@ def evaluate_pending():
     return count, failed
 
 
-def scan_moving_stocks(capital, max_scan=10):
-    """Auto-scan liquid NSE F&O stocks for upcoming momentum & suitable option chain."""
+def scan_moving_stocks(capital, max_scan=12):
+    """
+    Auto-scan liquid NSE F&O stocks for upcoming momentum & suitable option chain.
+    Includes liquidity & volume checks so dead/low-movement stocks are flagged or skipped.
+    """
     nse_master = master[master["EXCH"] == "NSE"].copy()
     candidates = nse_master[
         nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)
@@ -392,7 +478,7 @@ def scan_moving_stocks(capital, max_scan=10):
         return [], None
 
     results = []
-    progress = st.progress(0, text="High-momentum stocks scan ho rahe hain...")
+    progress = st.progress(0, text="High-momentum aur high-liquidity stocks scan ho rahe hain...")
 
     total = len(candidates)
     for idx, (_, stock) in enumerate(candidates.iterrows()):
@@ -404,6 +490,14 @@ def scan_moving_stocks(capital, max_scan=10):
             res = predict(df)
             latest = df.iloc[-1]
 
+            vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 0.0
+            atr_pct = float(latest["ATRPercent"]) if pd.notna(latest["ATRPercent"]) else 0.0
+            rsi_val = float(latest["RSI"]) if pd.notna(latest["RSI"]) else 50.0
+
+            # Liquidity & Movement check: Avoid dead/no-volume stocks
+            is_liquid = (vol_ratio >= 0.8) and (atr_pct >= 0.8)
+            liquidity_status = "🟢 Active" if is_liquid else "🔴 Low Vol/Move"
+
             best_opt, _ = build_option_chain_recommendation(
                 symbol=sym,
                 spot=float(res["entry"]),
@@ -412,14 +506,19 @@ def scan_moving_stocks(capital, max_scan=10):
                 atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
             )
 
-            # Momentum score: probability + volume boost + affordable option bonus
-            vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 1.0
-            dir_bonus = 20 if res["direction"] in ("Bullish", "Bearish") else 0
+            # Combined score: Probability first, boosted by Volume + Movement + Capital Fit
+            prob = float(res["probability"])
+            dir_bonus = 15 if res["direction"] in ("Bullish", "Bearish") else -20
+            liq_bonus = 20 if is_liquid else -30
             fit_bonus = 15 if best_opt["FitsCapital"] else 0
-            score = res["probability"] + min(vol_ratio * 10, 20) + dir_bonus + fit_bonus
+            score = prob + dir_bonus + liq_bonus + fit_bonus
 
             results.append({
                 "score": score,
+                "probability": prob,
+                "is_liquid": is_liquid,
+                "liquidity_status": liquidity_status,
+                "atr_pct": round(atr_pct, 2),
                 "symbol": sym,
                 "label": stock["LABEL"],
                 "code": stock["CODE"],
@@ -427,14 +526,29 @@ def scan_moving_stocks(capital, max_scan=10):
                 "data": df,
                 "best_option": best_opt,
                 "vol_ratio": round(vol_ratio, 2),
-                "rsi": round(float(latest["RSI"]), 1) if pd.notna(latest["RSI"]) else 50.0,
+                "rsi": round(rsi_val, 1),
             })
         except Exception:
             continue
 
     progress.empty()
-    results.sort(key=lambda x: x["score"], reverse=True)
-    return results, (results[0] if results else None)
+
+    # Sort primarily by Probability % (Descending: 100% -> 0%), then by Liquidity & Score
+    results.sort(key=lambda x: (x["probability"], x["is_liquid"], x["score"]), reverse=True)
+
+    # Select BEST actionable pick: Liquid + Directional + Fits Capital (fallback to highest score)
+    actionable = [
+        r for r in results
+        if r["is_liquid"] and r["result"]["direction"] in ("Bullish", "Bearish") and r["best_option"]["FitsCapital"]
+    ]
+    if not actionable:
+        actionable = [
+            r for r in results
+            if r["is_liquid"] and r["result"]["direction"] in ("Bullish", "Bearish")
+        ]
+    top_pick = actionable[0] if actionable else (results[0] if results else None)
+
+    return results, top_pick
 
 
 # ============================================================
@@ -443,7 +557,6 @@ def scan_moving_stocks(capital, max_scan=10):
 if page == "Dashboard (Stock Prediction)":
     st.title("MarketMind AI — Dashboard & Prediction")
 
-    # Quick stats bar at the top
     records = db.history()
     completed = records[records["status"] == "EVALUATED"]
     k1, k2, k3, k4 = st.columns(4)
@@ -473,8 +586,9 @@ if page == "Dashboard (Stock Prediction)":
         type="primary",
         use_container_width=True,
     ):
-        scan_results, top_pick = scan_moving_stocks(capital=capital, max_scan=10)
+        scan_results, top_pick = scan_moving_stocks(capital=capital, max_scan=12)
         state.scan_results = scan_results
+        state.top_pick = top_pick
         if top_pick:
             state.last_prediction = {
                 "result": top_pick["result"],
@@ -483,7 +597,6 @@ if page == "Dashboard (Stock Prediction)":
                 "code": top_pick["code"],
                 "symbol": top_pick["symbol"],
             }
-            # Save top pick to DB
             try:
                 stock_row = master[master["CODE"] == top_pick["code"]].iloc[0]
                 sid = db.start_search(stock_row, capital)
@@ -495,24 +608,47 @@ if page == "Dashboard (Stock Prediction)":
 
     # Show scan summary table if available
     if state.get("scan_results"):
-        st.subheader("🔥 Scanned Momentum Stocks Ranking")
+        st.subheader("🔥 Scanned Momentum Stocks Ranking (Probability High → Low)")
+        st.caption(
+            "🟢 **Bullish (CE)** = Green | 🔴 **Bearish (PE)** = Red | "
+            "100% Probability = Full solid color, 0% ke paas = Transparent"
+        )
+
+        # Highlight the best single recommendation
+        top = state.get("top_pick")
+        if top:
+            opt = top["best_option"]
+            st.info(
+                f"⭐ **Best Suggested Pick (High Liquidity + Momentum):** **{top['symbol']}** "
+                f"({top['result']['direction']} — {top['probability']}% Prob) | "
+                f"Option: **{opt['Strike']}** @ **₹{opt['Entry (₹)']}** | "
+                f"Lot Cost: **₹{opt['1 Lot Cost (₹)']:,.2f}** | "
+                f"Buy Lots: **{opt['MaxLots']}** | "
+                f"SL: **₹{opt['Stop Loss (₹)']}** | T1: **₹{opt['Target 1 (₹)']}** | "
+                f"Volume/Move: **{top['liquidity_status']}** (Vol {top['vol_ratio']}x, ATR {top['atr_pct']}%)"
+            )
+
         rows = []
         for item in state.scan_results:
             opt = item["best_option"]
             rows.append({
                 "Stock": item["symbol"],
                 "Direction": item["result"]["direction"],
-                "Prob %": item["result"]["probability"],
-                "Spot (₹)": item["result"]["entry"],
+                "Prob %": item["probability"],
+                "Liquidity": item["liquidity_status"],
                 "Vol Ratio": item["vol_ratio"],
-                "RSI": item["rsi"],
+                "ATR %": item["atr_pct"],
                 "Option Strike": opt["Strike"],
                 "Est. Prem (₹)": opt["Est. Premium (₹)"],
                 "1 Lot Cost (₹)": opt["1 Lot Cost (₹)"],
+                "Lots": opt["MaxLots"],
                 "Entry / SL / T1": f"{opt['Entry (₹)']} / {opt['Stop Loss (₹)']} / {opt['Target 1 (₹)']}",
                 "Fits Capital": "✅ Yes" if opt["FitsCapital"] else "❌ No",
             })
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+        rank_df = pd.DataFrame(rows).sort_values("Prob %", ascending=False).reset_index(drop=True)
+        styled_df = style_ranking_table(rank_df)
+        st.dataframe(styled_df, hide_index=True, use_container_width=True)
 
     st.divider()
 
@@ -564,7 +700,7 @@ if page == "Dashboard (Stock Prediction)":
                     pass
                 st.error(message)
 
-    # Display active prediction (either auto-scanned top pick or manually selected stock)
+    # Display active prediction
     if "last_prediction" in state:
         st.divider()
         display_prediction(state.last_prediction, capital)

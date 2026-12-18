@@ -510,27 +510,26 @@ def evaluate_pending():
     return count, failed
 
 
-def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=250):
+def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
     """
-    Fast batch scanner (5 scrip-codes per API request) across ALL F&O or NSE stocks.
-    Combines 1-Day + 1-Hour + 15-Min + 1-Min signals and fetches live Option Chain LTP.
+    Senior RA-grade F&O Option Chain Scanner:
+    - Strictly filters for stocks that ACTUALLY exist in INDstocks F&O master (no non-F&O cash stocks like 21STCENMGM/20MICRONS).
+    - Batch fetches 1-day candles (5 stocks/request).
+    - Verifies live Option Chain availability (NO fake Black-Scholes strike/lot/premium on non-F&O stocks).
+    - Confirms Multi-Timeframe alignment (1m / 15m / 1h) + liquidity/volume before picking the single best CE/PE setup.
     """
     nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
-    if universe_mode.startswith("Top 15"):
-        candidates = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)].head(max_scan)
-    elif universe_mode.startswith("All F&O") or universe_mode.startswith("F&O"):
-        if fno_df is not None and not fno_df.empty:
-            sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL"] if c in fno_df.columns), None)
-            if sym_col:
-                fno_syms = set(fno_df[sym_col].dropna().astype(str).str.upper().str.strip())
-                matched = nse_master[nse_master["TRADING_SYMBOL"].str.upper().isin(fno_syms)]
-                candidates = matched.head(max_scan) if not matched.empty else nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)]
-            else:
-                candidates = nse_master.head(max_scan)
-        else:
-            candidates = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)]
+
+    fno_syms = set()
+    if fno_df is not None and not fno_df.empty:
+        sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL"] if c in fno_df.columns), None)
+        if sym_col:
+            fno_syms = set(fno_df[sym_col].dropna().astype(str).str.upper().str.strip())
+
+    if fno_syms:
+        candidates = nse_master[nse_master["TRADING_SYMBOL"].str.upper().isin(fno_syms)].head(max_scan)
     else:
-        candidates = nse_master.head(max_scan)
+        candidates = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)].head(max_scan)
 
     if candidates.empty:
         return [], None
@@ -538,8 +537,7 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
     codes = candidates["CODE"].tolist()
     code_to_row = {row["CODE"]: row for _, row in candidates.iterrows()}
 
-    # Step 1: Batch fetch daily historical data (5 stocks per request!)
-    progress = st.progress(0, text=f"Batch fetching {len(codes)} stocks (5 per request)...")
+    progress = st.progress(0, text=f"RA Scanner: {len(codes)} F&O stocks batch-fetch ho rahe hain...")
     end_dt = now()
     start_dt = end_dt - timedelta(days=365)
 
@@ -549,7 +547,7 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
     for b_idx in range(0, len(codes), batch_size):
         chunk = codes[b_idx:b_idx + batch_size]
         cur_b = (b_idx // batch_size) + 1
-        progress.progress(min(0.65, cur_b / total_batches * 0.65), text=f"Batch {cur_b}/{total_batches} ({len(chunk)} stocks)...")
+        progress.progress(min(0.60, cur_b / total_batches * 0.60), text=f"Batch {cur_b}/{total_batches} ({len(chunk)} F&O stocks)...")
         part_map = fetch_batch_candles(state.token, chunk, start_dt, end_dt, interval="1day", batch_size=batch_size)
         daily_map.update(part_map)
 
@@ -557,7 +555,6 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
         progress.empty()
         return [], None
 
-    # Step 2: Run Daily Prediction on all fetched stocks
     daily_scored = []
     for code, df in daily_map.items():
         if len(df) < 80:
@@ -570,7 +567,7 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
             atr_pct = float(latest["ATRPercent"]) if pd.notna(latest["ATRPercent"]) else 0.0
             prob = float(res["probability"])
             if res["direction"] == "Sideways":
-                rank_score = prob * 0.4
+                rank_score = prob * 0.3
             else:
                 rank_score = prob + min(vol_ratio * 10, 20) + min(atr_pct * 4, 15)
             daily_scored.append((rank_score, code, df_ind, res, latest))
@@ -579,7 +576,6 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
 
     daily_scored.sort(key=lambda x: x[0], reverse=True)
 
-    # Step 3: Deep Multi-Timeframe (1m, 15m, 1h) + Live Option Chain on Top 15 candidates
     top_candidates = daily_scored[:15]
     results = []
     t_len = max(1, len(top_candidates))
@@ -587,7 +583,7 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
     for i, (rank_score, code, df_ind, res, latest) in enumerate(top_candidates):
         stock = code_to_row[code]
         sym = stock["TRADING_SYMBOL"]
-        progress.progress(0.65 + (i + 1) / t_len * 0.35, text=f"MTF (1m/15m/1h) & Live Option Chain: {sym} ({i + 1}/{t_len})...")
+        progress.progress(0.60 + (i + 1) / t_len * 0.40, text=f"RA Verification (MTF + Live Option Chain): {sym} ({i + 1}/{t_len})...")
 
         vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 0.0
         atr_pct = float(latest["ATRPercent"]) if pd.notna(latest["ATRPercent"]) else 0.0
@@ -602,18 +598,11 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
         opt_dir = res["direction"] if res["direction"] != "Sideways" else mtf.get("consensus", "Bullish")
         if opt_dir == "Sideways":
             opt_dir = "Bullish"
-
-        best_opt, _ = build_option_chain_recommendation(
-            symbol=sym,
-            spot=live_spot,
-            direction=opt_dir,
-            capital=capital,
-            atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
-        )
-
         opt_type = "CE" if opt_dir == "Bullish" else "PE"
+
+        # STRICT LIVE OPTION CHAIN CHECK — NO synthetic BS strike/lot on non-F&O stocks
+        best_opt = None
         expiry_str = get_nearest_expiry_from_fno(fno_df, sym)
-        chain_pick = None
         if expiry_str and str(stock["SECURITY_ID"]).isdigit():
             chain_data = fetch_live_option_chain(
                 state.token,
@@ -623,19 +612,30 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
                 segment="EQUITY",
                 strike_count=5,
             )
-            chain_pick = parse_best_live_option_leg(
+            best_opt = parse_best_live_option_leg(
                 chain_data,
                 opt_type=opt_type,
                 capital=capital,
-                lot_size=best_opt["Lot Size"],
+                lot_size=250,
                 min_delta=0.30,
                 sl_points_max=10.0,
             )
 
-        if chain_pick:
-            best_opt = chain_pick
-        else:
-            best_opt["PriceSource"] = "🟡 Est. (BS)"
+        if not best_opt:
+            best_opt = {
+                "Strike": "N/A (No Live Chain)",
+                "Est. Premium (₹)": 0.0,
+                "Entry (₹)": 0.0,
+                "Stop Loss (₹)": 0.0,
+                "Target 1 (₹)": 0.0,
+                "Target 2 (₹)": 0.0,
+                "Est. Delta": 0.0,
+                "Lot Size": 0,
+                "1 Lot Cost (₹)": 0.0,
+                "FitsCapital": False,
+                "MaxLots": 0,
+                "PriceSource": "⚪ No Live Chain",
+            }
 
         news_sent, _ = fetch_news_sentiment(sym)
         res["news_sentiment"] = news_sent
@@ -643,11 +643,14 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
         res["live_spot"] = live_spot
         res["mtf"] = f"{mtf['tf_1m']}/{mtf['tf_15m']}/{mtf['tf_1h']}"
 
+        has_live_chain = best_opt["PriceSource"] == "🟢 Live API Chain"
         mtf_bonus = 15 if mtf["consensus"] == res["direction"] and res["direction"] != "Sideways" else 0
-        final_score = float(res["probability"]) + mtf_bonus + (15 if is_liquid else -20) + (10 if best_opt["FitsCapital"] else 0)
+        chain_bonus = 25 if has_live_chain else -50
+        final_score = float(res["probability"]) + mtf_bonus + chain_bonus + (15 if is_liquid else -20) + (10 if best_opt["FitsCapital"] else 0)
 
         results.append({
             "score": final_score,
+            "has_live_chain": has_live_chain,
             "probability": float(res["probability"]),
             "is_liquid": is_liquid,
             "liquidity_status": liquidity_status,
@@ -663,12 +666,15 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
         })
 
     progress.empty()
-    results.sort(key=lambda x: (x["score"], x["probability"]), reverse=True)
+    results.sort(key=lambda x: (x["has_live_chain"], x["score"], x["probability"]), reverse=True)
 
+    # RA Best Pick: MUST have live Option Chain + Liquid + Directional + Fits Capital
     actionable = [
         r for r in results
-        if r["is_liquid"] and r["result"]["direction"] in ("Bullish", "Bearish") and r["best_option"]["FitsCapital"]
+        if r["has_live_chain"] and r["is_liquid"] and r["result"]["direction"] in ("Bullish", "Bearish") and r["best_option"]["FitsCapital"]
     ]
+    if not actionable:
+        actionable = [r for r in results if r["has_live_chain"] and r["result"]["direction"] in ("Bullish", "Bearish")]
     top_pick = actionable[0] if actionable else (results[0] if results else None)
     return results, top_pick
 
@@ -677,7 +683,8 @@ def scan_moving_stocks(capital, universe_mode="All F&O Stocks (~200)", max_scan=
 # PAGE 1: DASHBOARD (STOCK PREDICTION + CAPITAL AUTO-SCAN)
 # ============================================================
 if page == "Dashboard (Stock Prediction)":
-    st.title("MarketMind AI — Dashboard & Prediction")
+    st.title("MarketMind AI — Senior RA Desk (F&O Option Chain)")
+    st.caption("Verified F&O Stocks Only • Live Option Chain Filter • MTF (1m/15m/1h/1d) • Tight SL (₹1–₹10)")
 
     records = db.history()
     completed = records[records["status"] == "EVALUATED"]
@@ -702,24 +709,7 @@ if page == "Dashboard (Stock Prediction)":
         key="capital",
     )
 
-    u_col1, u_col2 = st.columns([2, 1])
-    with u_col1:
-        universe_mode = st.selectbox(
-            "📊 Scan Universe (Auto-Selected)",
-            ["All F&O Stocks (~200)", "Full NSE Equity Master", "Top 15 Watchlist"],
-            index=0,
-        )
-    with u_col2:
-        max_scan = st.number_input(
-            "Max Stocks Limit",
-            min_value=20,
-            max_value=2500,
-            value=250,
-            step=50,
-            help="INDstocks batch requests (5 stocks/request) ke saath high limit.",
-        )
-
-    # Step 2: Predict button RIGHT BELOW Capital
+    # Step 2: Predict button RIGHT BELOW Capital (RA-grade F&O Option Chain scanner)
     if st.button(
         "🚀 Predict Best Moving Stock & Option Chain",
         type="primary",
@@ -727,8 +717,8 @@ if page == "Dashboard (Stock Prediction)":
     ):
         scan_results, top_pick = scan_moving_stocks(
             capital=capital,
-            universe_mode=universe_mode,
-            max_scan=int(max_scan),
+            universe_mode="F&O Only",
+            max_scan=250,
         )
         state.scan_results = scan_results
         state.top_pick = top_pick

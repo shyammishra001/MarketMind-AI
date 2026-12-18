@@ -357,7 +357,7 @@ def display_option_setup(symbol, code, spot, direction, capital, atr):
 
     opt_type = "CE" if direction == "Bullish" else "PE"
     expiry_str = get_nearest_expiry_from_fno(fno_df, symbol)
-    real_lot = get_lot_size_from_fno(fno_df, symbol) or 250
+    real_lot = get_lot_size_from_fno(fno_df, symbol)
 
     sec_id = code.split("_")[-1] if "_" in str(code) else str(code)
     exch = code.split("_")[0] if "_" in str(code) else "NSE"
@@ -388,6 +388,24 @@ def display_option_setup(symbol, code, spot, direction, capital, atr):
             "(ya yeh stock F&O mein nahi hai). Fake/estimated price nahi dikhaya ja raha."
         )
         return
+
+    # Cross-verify exact latest LTP from 1-minute candle / quote for the chosen strike
+    exact_ltp, _, exact_lot, _ = get_live_option_ltp(
+        state.token, fno_df, symbol, best["StrikeNum"], opt_type
+    )
+    if exact_lot and exact_lot > 1:
+        best["Lot Size"] = int(exact_lot)
+    if exact_ltp and exact_ltp > 0:
+        best["Entry (₹)"] = round(exact_ltp, 2)
+        best["Live LTP (₹)"] = round(exact_ltp, 2)
+        sl_risk = round(min(10.0, max(0.5, exact_ltp * 0.25)), 2)
+        best["Stop Loss (₹)"] = round(max(0.05, exact_ltp - sl_risk), 2)
+        best["Target 1 (₹)"] = round(exact_ltp + sl_risk * 3.0, 2)
+        best["Target 2 (₹)"] = round(exact_ltp + sl_risk * 5.0, 2)
+
+    best["1 Lot Cost (₹)"] = round(best["Entry (₹)"] * best["Lot Size"], 2)
+    best["FitsCapital"] = (best["1 Lot Cost (₹)"] <= capital) if capital > 0 else False
+    best["MaxLots"] = int(capital // best["1 Lot Cost (₹)"]) if (best["FitsCapital"] and best["1 Lot Cost (₹)"] > 0) else 0
 
     st.subheader(f"🎯 LIVE Option Chain Setup ({symbol} • Expiry: {expiry_str})")
 
@@ -635,7 +653,7 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
                 segment="EQUITY",
                 strike_count=5,
             )
-            real_lot = get_lot_size_from_fno(fno_df, sym) or 250
+            real_lot = get_lot_size_from_fno(fno_df, sym)
             best_opt, _ = parse_live_option_chain_full(
                 chain_data,
                 opt_type=opt_type,

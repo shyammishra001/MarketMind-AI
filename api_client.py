@@ -654,25 +654,82 @@ def multi_timeframe_signal(token, code):
 
 
 def get_lot_size_from_fno(fno_df, symbol):
-    """Extract exact real NSE F&O lot size for a symbol from INDstocks F&O master CSV."""
-    if fno_df is None or fno_df.empty:
+    """
+    Extract exact real NSE F&O lot size for a symbol from INDstocks F&O master CSV.
+    Automatically detects any column containing 'LOT' (e.g. SEM_LOT_UNITS, LOT_SIZE, MARKET_LOT, BOARD_LOT_QUANTITY).
+    """
+    if fno_df is not None and not fno_df.empty:
+        try:
+            sym_col = next(
+                (c for c in ["UNDERLYING_SYMBOL", "SYMBOL", "TRADING_SYMBOL", "SEM_TRADING_SYMBOL"] if c in fno_df.columns),
+                None,
+            )
+            # Dynamically find any lot-related column in the CSV
+            preferred_lot_cols = [
+                "LOT_SIZE",
+                "SEM_LOT_UNITS",
+                "BOARD_LOT_QUANTITY",
+                "MARKET_LOT",
+                "LOT_UNITS",
+                "LOT",
+            ]
+            lot_col = next((c for c in preferred_lot_cols if c in fno_df.columns), None)
+            if not lot_col:
+                lot_col = next((c for c in fno_df.columns if "LOT" in c.upper()), None)
+
+            if sym_col and lot_col:
+                sym_upper = symbol.upper().strip()
+                sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.strip() == sym_upper]
+                if sub.empty:
+                    sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.startswith(sym_upper + " ") | fno_df[sym_col].fillna("").str.upper().str.startswith(sym_upper + "-")]
+                if sub.empty:
+                    sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.startswith(sym_upper)]
+                if not sub.empty:
+                    vals = pd.to_numeric(sub[lot_col], errors="coerce").dropna()
+                    vals = vals[vals > 1]
+                    if not vals.empty:
+                        return int(vals.iloc[0])
+        except Exception:
+            pass
+
+    # Fallback to known NSE F&O lot sizes table (never hardcode 250 for all stocks!)
+    try:
+        from option_engine import DEFAULT_LOT_SIZES
+        if symbol.upper() in DEFAULT_LOT_SIZES:
+            return int(DEFAULT_LOT_SIZES[symbol.upper()])
+    except Exception:
+        pass
+
+    return None
+
+
+def fetch_exact_ltp_quote(token, scrip_code):
+    """
+    Try INDstocks /market/quotes/ltp or latest 1-minute candle for an exact option scrip_code
+    so the displayed price matches live broker LTP (e.g. Groww/NSE) accurately.
+    """
+    if not scrip_code:
         return None
     try:
-        sym_col = next((c for c in ["UNDERLYING_SYMBOL", "SYMBOL", "TRADING_SYMBOL"] if c in fno_df.columns), None)
-        lot_col = next((c for c in ["LOT_SIZE", "BOARD_LOT_QUANTITY", "LOT"] if c in fno_df.columns), None)
-        if not sym_col or not lot_col:
-            return None
-        sub = fno_df[fno_df[sym_col].fillna("").str.upper() == symbol.upper()]
-        if sub.empty:
-            sub = fno_df[fno_df[sym_col].fillna("").str.upper().str.startswith(symbol.upper())]
-        if sub.empty:
-            return None
-        vals = pd.to_numeric(sub[lot_col], errors="coerce").dropna()
-        if vals.empty:
-            return None
-        return int(vals.iloc[0])
+        resp = request_data(token, "/market/quotes/ltp", {"scrip-codes": str(scrip_code)})
+        payload = resp.json()
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            item = data.get(str(scrip_code), data)
+            if isinstance(item, dict):
+                for k in ("ltp", "last_price", "live_price", "close"):
+                    if item.get(k) is not None and float(item[k]) > 0:
+                        return float(item[k])
     except Exception:
-        return None
+        pass
+    try:
+        now = datetime.now(IST)
+        c = candles(token, str(scrip_code), now - timedelta(days=3), now, "1minute")
+        if not c.empty:
+            return float(c.iloc[-1]["Close"])
+    except Exception:
+        pass
+    return None
 
 
 def parse_live_option_chain_full(chain_data, opt_type, capital, lot_size, min_delta=0.30, sl_points_max=10.0):
@@ -697,11 +754,16 @@ def parse_live_option_chain_full(chain_data, opt_type, capital, lot_size, min_de
         if not isinstance(leg, dict):
             continue
 
-        ltp = leg.get("ltp")
-        if ltp is None:
-            ltp = leg.get("last_price")
-        if ltp is None:
-            ltp = leg.get("close")
+        ltp = None
+        for k in ("last_price", "ltp", "live_price", "last_traded_price", "close"):
+            if leg.get(k) is not None:
+                try:
+                    val = float(leg.get(k))
+                    if val > 0:
+                        ltp = val
+                        break
+                except (TypeError, ValueError):
+                    continue
         try:
             ltp = float(ltp)
         except (TypeError, ValueError):
@@ -719,7 +781,12 @@ def parse_live_option_chain_full(chain_data, opt_type, capital, lot_size, min_de
         oi = int(float(leg.get("oi", 0) or 0))
         iv = round(float(leg.get("iv", 0) or 0), 1)
 
-        lot = int(lot_size) if lot_size and lot_size > 0 else 1
+        leg_lot = leg.get("lot_size") or leg.get("lotSize") or chain_data.get("lot_size")
+        try:
+            leg_lot = int(float(leg_lot)) if leg_lot else None
+        except (TypeError, ValueError):
+            leg_lot = None
+        lot = leg_lot if (leg_lot and leg_lot > 1) else (int(lot_size) if lot_size and lot_size > 0 else 1)
         lot_cost = round(ltp * lot, 2)
         affordable = (lot_cost <= capital) if capital > 0 else False
 

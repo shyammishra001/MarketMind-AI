@@ -279,3 +279,110 @@ def fetch_option_chain_quotes(token, option_codes):
         return results
     except Exception:
         return {}
+
+
+def get_live_option_ltp(token, fno_df, symbol, strike, opt_type):
+    """
+    Match the exact active option contract in INDstocks F&O master CSV
+    and fetch its LIVE 1-minute LTP (instead of theoretical Black-Scholes).
+    Returns (live_price, expiry_str, lot_size, code) or (None, None, None, None).
+    """
+    if fno_df is None or fno_df.empty:
+        return None, None, None, None
+
+    try:
+        df = fno_df.copy()
+        sym_col = next((c for c in ["UNDERLYING_SYMBOL", "TRADING_SYMBOL", "SYMBOL", "CUSTOM_SYMBOL"] if c in df.columns), None)
+        if not sym_col:
+            return None, None, None, None
+
+        # Match underlying symbol
+        sub = df[df[sym_col].fillna("").str.upper().str.contains(symbol.upper(), regex=False)].copy()
+        if sub.empty:
+            return None, None, None, None
+
+        # Filter by option type (CE / PE)
+        opt_col = next((c for c in ["OPTION_TYPE", "INSTRUMENT_NAME", "TRADING_SYMBOL"] if c in sub.columns), None)
+        if opt_col:
+            sub = sub[sub[opt_col].fillna("").str.upper().str.endswith(opt_type) | sub[opt_col].fillna("").str.upper().str.contains(f" {opt_type}", regex=False)]
+
+        # Filter by strike price
+        strike_col = next((c for c in ["STRIKE_PRICE", "STRIKE"] if c in sub.columns), None)
+        if strike_col:
+            sub["_STRIKE_NUM"] = pd.to_numeric(sub[strike_col], errors="coerce")
+            sub = sub[(sub["_STRIKE_NUM"] - float(strike)).abs() < 0.5]
+        elif "TRADING_SYMBOL" in sub.columns:
+            strike_str = f"{float(strike):g}"
+            sub = sub[sub["TRADING_SYMBOL"].fillna("").str.contains(strike_str, regex=False)]
+
+        if sub.empty:
+            return None, None, None, None
+
+        # Pick nearest upcoming expiry
+        exp_col = next((c for c in ["EXPIRY_DATE", "EXPIRY"] if c in sub.columns), None)
+        if exp_col:
+            sub["_EXP"] = pd.to_datetime(sub[exp_col], errors="coerce")
+            today = pd.Timestamp(datetime.now(IST).date())
+            future_sub = sub[sub["_EXP"] >= today].sort_values("_EXP")
+            if not future_sub.empty:
+                sub = future_sub
+
+        row = sub.iloc[0]
+        exch = str(row.get("EXCH", "NFO")).strip().upper()
+        if exch == "NSE":
+            exch = "NFO"
+        sec_id = str(row.get("SECURITY_ID", "")).strip().replace(".0", "")
+        code = f"{exch}_{sec_id}"
+
+        lot_col = next((c for c in ["LOT_SIZE", "BOARD_LOT_QUANTITY", "LOT"] if c in row.index), None)
+        lot_size = int(float(row[lot_col])) if lot_col and pd.notna(row[lot_col]) else None
+        expiry_str = str(row.get(exp_col, "")) if exp_col else ""
+
+        now = datetime.now(IST)
+        # Try 1minute candle first, fallback to 1day
+        try:
+            c = candles(token, code, now - timedelta(days=3), now, "1minute")
+            if not c.empty:
+                return float(c.iloc[-1]["Close"]), expiry_str, lot_size, code
+        except Exception:
+            pass
+
+        try:
+            c = candles(token, code, now - timedelta(days=10), now, "1day")
+            if not c.empty:
+                return float(c.iloc[-1]["Close"]), expiry_str, lot_size, code
+        except Exception:
+            pass
+
+        return None, expiry_str, lot_size, code
+    except Exception:
+        return None, None, None, None
+
+
+def intraday_momentum_check(token, code):
+    """
+    Fetch LIVE 5-minute intraday candles to verify if the stock actually has
+    active movement RIGHT NOW for the remaining session today.
+    Returns dict with live_spot, move_pct_15m, vol_spike, trend_now.
+    """
+    try:
+        now = datetime.now(IST)
+        df = candles(token, code, now - timedelta(days=2), now, "5minute")
+        if df.empty or len(df) < 5:
+            return None
+        latest = df.iloc[-1]
+        prev3 = df.iloc[-4]
+        live_spot = float(latest["Close"])
+        move_15m = ((live_spot - float(prev3["Close"])) / float(prev3["Close"])) * 100.0
+        avg_vol = float(df["Volume"].iloc[-20:-1].mean()) if len(df) >= 6 else float(df["Volume"].mean())
+        vol_spike = (float(latest["Volume"]) / avg_vol) if avg_vol > 0 else 1.0
+        trend_now = "Bullish" if move_15m > 0.1 else ("Bearish" if move_15m < -0.1 else "Sideways")
+        return {
+            "live_spot": round(live_spot, 2),
+            "move_15m_pct": round(move_15m, 2),
+            "intraday_vol_spike": round(vol_spike, 2),
+            "trend_now": trend_now,
+            "last_candle_time": latest["Time"].strftime("%d %b %I:%M %p"),
+        }
+    except Exception:
+        return None

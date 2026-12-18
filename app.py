@@ -11,11 +11,16 @@ import database as db
 
 from api_client import (
     MarketDataError,
+    fno_master,
+    get_live_option_ltp,
     historical_data,
     instrument_master,
+    intraday_momentum_check,
     latest_minute,
     validate_token,
 )
+import requests
+import xml.etree.ElementTree as ET
 
 from indicators import add_indicators
 from learning_engine import predict
@@ -196,6 +201,43 @@ try:
             state.master_date = now().date()
 
     master = state.master
+
+    if (
+        "fno_master" not in state
+        or state.get("fno_master_date") != now().date()
+    ):
+        state.fno_master = fno_master(state.token)
+        state.fno_master_date = now().date()
+
+    fno_df = state.fno_master
+
+
+def fetch_news_sentiment(symbol):
+    """Quick live news check from Yahoo Finance RSS for basic bullish/bearish verification."""
+    try:
+        url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={symbol}.NS&region=IN&lang=en-IN"
+        r = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return "Neutral", 0
+        root = ET.fromstring(r.content)
+        titles = [item.findtext("title", "") for item in root.findall(".//item")[:5]]
+        if not titles:
+            return "Neutral", 0
+        pos_words = ["surge", "jump", "gain", "rally", "profit", "buy", "upgrade", "high", "win", "beat", "rise"]
+        neg_words = ["fall", "drop", "slump", "loss", "sell", "downgrade", "low", "miss", "cut", "decline", "warn"]
+        score = 0
+        for t in titles:
+            tl = t.lower()
+            score += sum(1 for w in pos_words if w in tl)
+            score -= sum(1 for w in neg_words if w in tl)
+        if score > 0:
+            return "Positive", score
+        elif score < 0:
+            return "Negative", score
+        return "Neutral", 0
+    except Exception:
+        return "Neutral", 0
+
 
 except MarketDataError as error:
     st.error(error)
@@ -498,13 +540,46 @@ def scan_moving_stocks(capital, max_scan=12):
             is_liquid = (vol_ratio >= 0.8) and (atr_pct >= 0.8)
             liquidity_status = "🟢 Active" if is_liquid else "🔴 Low Vol/Move"
 
+            # 1) Live 5-min intraday check (for remaining session momentum)
+            intra = intraday_momentum_check(state.token, stock["CODE"])
+            live_spot = intra["live_spot"] if intra else float(res["entry"])
+            move_15m = intra["move_15m_pct"] if intra else 0.0
+
+            # 2) Build option recommendation using LIVE spot
+            opt_dir = res["direction"] if res["direction"] != "Sideways" else "Bullish"
             best_opt, _ = build_option_chain_recommendation(
                 symbol=sym,
-                spot=float(res["entry"]),
-                direction=res["direction"] if res["direction"] != "Sideways" else "Bullish",
+                spot=live_spot,
+                direction=opt_dir,
                 capital=capital,
                 atr=float(latest["ATR"]) if pd.notna(latest["ATR"]) else None,
             )
+
+            # 3) Match LIVE Option Chain LTP from INDstocks F&O API!
+            opt_type = "CE" if opt_dir == "Bullish" else "PE"
+            live_ltp, exp_str, live_lot, opt_code = get_live_option_ltp(
+                state.token, fno_df, sym, best_opt["StrikeNum"], opt_type
+            )
+            if live_ltp is not None and live_ltp > 0:
+                best_opt["Est. Premium (₹)"] = round(live_ltp, 2)
+                best_opt["Entry (₹)"] = round(live_ltp, 2)
+                best_opt["Stop Loss (₹)"] = round(live_ltp * 0.70, 2)
+                best_opt["Target 1 (₹)"] = round(live_ltp * 1.60, 2)
+                best_opt["Target 2 (₹)"] = round(live_ltp * 1.90, 2)
+                if live_lot:
+                    best_opt["Lot Size"] = live_lot
+                best_opt["1 Lot Cost (₹)"] = round(live_ltp * best_opt["Lot Size"], 2)
+                best_opt["FitsCapital"] = best_opt["1 Lot Cost (₹)"] <= capital
+                best_opt["MaxLots"] = int(capital // best_opt["1 Lot Cost (₹)"]) if best_opt["FitsCapital"] else 0
+                best_opt["PriceSource"] = "🟢 Live LTP"
+            else:
+                best_opt["PriceSource"] = "🟡 Est. (BS)"
+
+            # 4) News sentiment cross-check
+            news_sent, _ = fetch_news_sentiment(sym)
+            res["news_sentiment"] = news_sent
+            res["move_15m"] = move_15m
+            res["live_spot"] = live_spot
 
             # Combined score: Probability first, boosted by Volume + Movement + Capital Fit
             prob = float(res["probability"])
@@ -634,20 +709,30 @@ if page == "Dashboard (Stock Prediction)":
             rows.append({
                 "Stock": item["symbol"],
                 "Direction": item["result"]["direction"],
-                "Prob %": item["probability"],
+                "Prob %": round(float(item["probability"]), 1),
+                "News": item["result"].get("news_sentiment", "Neutral"),
+                "15m %": round(float(item["result"].get("move_15m", 0.0)), 1),
                 "Liquidity": item["liquidity_status"],
-                "Vol Ratio": item["vol_ratio"],
-                "ATR %": item["atr_pct"],
+                "Vol Ratio": round(float(item["vol_ratio"]), 1),
+                "ATR %": round(float(item["atr_pct"]), 1),
                 "Option Strike": opt["Strike"],
-                "Est. Prem (₹)": opt["Est. Premium (₹)"],
-                "1 Lot Cost (₹)": opt["1 Lot Cost (₹)"],
-                "Lots": opt["MaxLots"],
-                "Entry / SL / T1": f"{opt['Entry (₹)']} / {opt['Stop Loss (₹)']} / {opt['Target 1 (₹)']}",
+                "Prem Source": opt.get("PriceSource", "🟡 Est."),
+                "Prem (₹)": round(float(opt["Est. Premium (₹)"]), 1),
+                "1 Lot Cost (₹)": round(float(opt["1 Lot Cost (₹)"]), 1),
+                "Lots": int(opt["MaxLots"]),
+                "Entry / SL / T1": f"{opt['Entry (₹)']:.1f} / {opt['Stop Loss (₹)']:.1f} / {opt['Target 1 (₹)']:.1f}",
                 "Fits Capital": "✅ Yes" if opt["FitsCapital"] else "❌ No",
             })
 
         rank_df = pd.DataFrame(rows).sort_values("Prob %", ascending=False).reset_index(drop=True)
-        styled_df = style_ranking_table(rank_df)
+        styled_df = style_ranking_table(rank_df).format({
+            "Prob %": "{:.1f}",
+            "15m %": "{:.1f}",
+            "Vol Ratio": "{:.1f}",
+            "ATR %": "{:.1f}",
+            "Prem (₹)": "{:.1f}",
+            "1 Lot Cost (₹)": "{:.1f}",
+        })
         st.dataframe(styled_df, hide_index=True, use_container_width=True)
 
     st.divider()

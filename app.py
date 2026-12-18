@@ -211,6 +211,10 @@ try:
 
     fno_df = state.fno_master
 
+except MarketDataError as error:
+    st.error(error)
+    st.stop()
+
 
 def fetch_news_sentiment(symbol):
     """Quick live news check from Yahoo Finance RSS for basic bullish/bearish verification."""
@@ -237,11 +241,6 @@ def fetch_news_sentiment(symbol):
         return "Neutral", 0
     except Exception:
         return "Neutral", 0
-
-
-except MarketDataError as error:
-    st.error(error)
-    st.stop()
 
 
 @st.fragment(run_every="15s")

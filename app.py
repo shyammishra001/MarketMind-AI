@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import json
 import os
@@ -553,11 +554,11 @@ def evaluate_pending():
 
 def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
     """
-    Senior RA-grade F&O Option Chain Scanner:
-    - Strictly filters for stocks that ACTUALLY exist in INDstocks F&O master (no non-F&O cash stocks like 21STCENMGM/20MICRONS).
-    - Batch fetches 1-day candles (5 stocks/request).
-    - Verifies live Option Chain availability (NO fake Black-Scholes strike/lot/premium on non-F&O stocks).
-    - Confirms Multi-Timeframe alignment (1m / 15m / 1h) + liquidity/volume before picking the single best CE/PE setup.
+    Fast Parallel Senior RA Scanner:
+    - Scans ALL 200+ NSE F&O stocks using parallel batch requests (5 stocks/request).
+    - Uses backtested best formula (Pro Momentum vs k-NN) from learning_engine.
+    - Internally filters for High Liquidity, Volume, ATR/Movement, Live Option Chain, and 1-Lot Capital Fit.
+    - Returns ONLY the Top Best actionable setups (compact table).
     """
     nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
 
@@ -578,24 +579,40 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
     codes = candidates["CODE"].tolist()
     code_to_row = {row["CODE"]: row for _, row in candidates.iterrows()}
 
-    progress = st.progress(0, text=f"RA Scanner: {len(codes)} F&O stocks batch-fetch ho rahe hain...")
+    progress = st.progress(0, text=f"Scanning all {len(codes)} NSE F&O stocks (Parallel Fast Mode)...")
     end_dt = now()
     start_dt = end_dt - timedelta(days=365)
 
-    daily_map = {}
+    # Parallel batch fetch (5 stocks per request, 4 concurrent workers for speed without 429)
     batch_size = 5
-    total_batches = max(1, (len(codes) + batch_size - 1) // batch_size)
-    for b_idx in range(0, len(codes), batch_size):
-        chunk = codes[b_idx:b_idx + batch_size]
-        cur_b = (b_idx // batch_size) + 1
-        progress.progress(min(0.60, cur_b / total_batches * 0.60), text=f"Batch {cur_b}/{total_batches} ({len(chunk)} F&O stocks)...")
-        part_map = fetch_batch_candles(state.token, chunk, start_dt, end_dt, interval="1day", batch_size=batch_size)
-        daily_map.update(part_map)
+    chunks = [codes[i:i + batch_size] for i in range(0, len(codes), batch_size)]
+    daily_map = {}
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(fetch_batch_candles, state.token, chunk, start_dt, end_dt, "1day", batch_size): idx
+            for idx, chunk in enumerate(chunks)
+        }
+        done_count = 0
+        total_chunks = max(1, len(chunks))
+        for fut in as_completed(futures):
+            done_count += 1
+            try:
+                part = fut.result()
+                if part:
+                    daily_map.update(part)
+            except Exception:
+                pass
+            progress.progress(
+                min(0.55, done_count / total_chunks * 0.55),
+                text=f"Fetched {len(daily_map)}/{len(codes)} F&O stocks...",
+            )
 
     if not daily_map:
         progress.empty()
         return [], None
 
+    # Step 2: Score all fetched F&O stocks using backtested formula + strict liquidity/movement filter
     daily_scored = []
     for code, df in daily_map.items():
         if len(df) < 80:
@@ -607,16 +624,21 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
             vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 0.0
             atr_pct = float(latest["ATRPercent"]) if pd.notna(latest["ATRPercent"]) else 0.0
             prob = float(res["probability"])
-            if res["direction"] == "Sideways":
-                rank_score = prob * 0.3
-            else:
-                rank_score = prob + min(vol_ratio * 10, 20) + min(atr_pct * 4, 15)
+
+            # Internal filter: skip dead/low-movement or sideways stocks
+            if res["direction"] not in ("Bullish", "Bearish"):
+                continue
+            if vol_ratio < 0.8 or atr_pct < 0.8:
+                continue
+
+            rank_score = prob + min(vol_ratio * 10, 20) + min(atr_pct * 4, 15)
             daily_scored.append((rank_score, code, df_ind, res, latest))
         except Exception:
             continue
 
     daily_scored.sort(key=lambda x: x[0], reverse=True)
 
+    # Step 3: Verify Live Option Chain + MTF on Top 15 strongest F&O movers
     top_candidates = daily_scored[:15]
     results = []
     t_len = max(1, len(top_candidates))
@@ -624,102 +646,83 @@ def scan_moving_stocks(capital, universe_mode="F&O Only", max_scan=250):
     for i, (rank_score, code, df_ind, res, latest) in enumerate(top_candidates):
         stock = code_to_row[code]
         sym = stock["TRADING_SYMBOL"]
-        progress.progress(0.60 + (i + 1) / t_len * 0.40, text=f"RA Verification (MTF + Live Option Chain): {sym} ({i + 1}/{t_len})...")
+        progress.progress(
+            0.55 + (i + 1) / t_len * 0.45,
+            text=f"Verifying Live Option Chain & MTF: {sym} ({i + 1}/{t_len})...",
+        )
 
-        vol_ratio = float(latest["VolumeRatio"]) if pd.notna(latest["VolumeRatio"]) else 0.0
-        atr_pct = float(latest["ATRPercent"]) if pd.notna(latest["ATRPercent"]) else 0.0
-        rsi_val = float(latest["RSI"]) if pd.notna(latest["RSI"]) else 50.0
-        is_liquid = (vol_ratio >= 0.8) and (atr_pct >= 0.8)
-        liquidity_status = "🟢 Active" if is_liquid else "🔴 Low Vol/Move"
-
-        mtf = multi_timeframe_signal(state.token, code)
-        live_spot = mtf["live_spot"] if mtf.get("live_spot") else float(res["entry"])
-        move_15m = mtf.get("move_15m_pct", 0.0)
-
-        opt_dir = res["direction"] if res["direction"] != "Sideways" else mtf.get("consensus", "Bullish")
-        if opt_dir == "Sideways":
-            opt_dir = "Bullish"
+        opt_dir = res["direction"]
         opt_type = "CE" if opt_dir == "Bullish" else "PE"
 
-        # STRICT LIVE OPTION CHAIN CHECK — NO synthetic BS strike/lot on non-F&O stocks
-        best_opt = None
         expiry_str = get_nearest_expiry_from_fno(fno_df, sym)
-        if expiry_str and str(stock["SECURITY_ID"]).isdigit():
-            chain_data = fetch_live_option_chain(
-                state.token,
-                underlying_scrip=stock["SECURITY_ID"],
-                expiry=expiry_str,
-                exchange=stock["EXCH"],
-                segment="EQUITY",
-                strike_count=5,
-            )
-            real_lot = get_lot_size_from_fno(fno_df, sym)
-            best_opt, _ = parse_live_option_chain_full(
-                chain_data,
-                opt_type=opt_type,
-                capital=capital,
-                lot_size=real_lot,
-                min_delta=0.30,
-                sl_points_max=10.0,
-            )
+        if not expiry_str or not str(stock["SECURITY_ID"]).isdigit():
+            continue
 
+        chain_data = fetch_live_option_chain(
+            state.token,
+            underlying_scrip=stock["SECURITY_ID"],
+            expiry=expiry_str,
+            exchange=stock["EXCH"],
+            segment="EQUITY",
+            strike_count=5,
+        )
+        real_lot = get_lot_size_from_fno(fno_df, sym)
+        best_opt, _ = parse_live_option_chain_full(
+            chain_data,
+            opt_type=opt_type,
+            capital=capital,
+            lot_size=real_lot,
+            min_delta=0.30,
+            sl_points_max=10.0,
+        )
         if not best_opt:
-            best_opt = {
-                "Strike": "N/A (No Live Chain)",
-                "Est. Premium (₹)": 0.0,
-                "Entry (₹)": 0.0,
-                "Stop Loss (₹)": 0.0,
-                "Target 1 (₹)": 0.0,
-                "Target 2 (₹)": 0.0,
-                "Est. Delta": 0.0,
-                "Lot Size": 0,
-                "1 Lot Cost (₹)": 0.0,
-                "FitsCapital": False,
-                "MaxLots": 0,
-                "PriceSource": "⚪ No Live Chain",
-            }
+            continue
 
-        news_sent, _ = fetch_news_sentiment(sym)
-        res["news_sentiment"] = news_sent
-        res["move_15m"] = move_15m
-        res["live_spot"] = live_spot
-        res["mtf"] = f"{mtf['tf_1m']}/{mtf['tf_15m']}/{mtf['tf_1h']}"
+        # Cross-verify exact LTP from 1m candle
+        exact_ltp, _, exact_lot, _ = get_live_option_ltp(
+            state.token, fno_df, sym, best_opt["StrikeNum"], opt_type
+        )
+        if exact_lot and exact_lot > 1:
+            best_opt["Lot Size"] = int(exact_lot)
+        if exact_ltp and exact_ltp > 0:
+            best_opt["Entry (₹)"] = round(exact_ltp, 2)
+            best_opt["Est. Premium (₹)"] = round(exact_ltp, 2)
+            sl_risk = round(min(10.0, max(0.5, exact_ltp * 0.25)), 2)
+            best_opt["Stop Loss (₹)"] = round(max(0.05, exact_ltp - sl_risk), 2)
+            best_opt["Target 1 (₹)"] = round(exact_ltp + sl_risk * 3.0, 2)
+            best_opt["Target 2 (₹)"] = round(exact_ltp + sl_risk * 5.0, 2)
 
-        has_live_chain = best_opt["PriceSource"] == "🟢 Live API Chain"
-        mtf_bonus = 15 if mtf["consensus"] == res["direction"] and res["direction"] != "Sideways" else 0
-        chain_bonus = 25 if has_live_chain else -50
-        final_score = float(res["probability"]) + mtf_bonus + chain_bonus + (15 if is_liquid else -20) + (10 if best_opt["FitsCapital"] else 0)
+        best_opt["1 Lot Cost (₹)"] = round(best_opt["Entry (₹)"] * best_opt["Lot Size"], 2)
+        best_opt["FitsCapital"] = (best_opt["1 Lot Cost (₹)"] <= capital) if capital > 0 else False
+
+        mtf = multi_timeframe_signal(state.token, code)
+        mtf_bonus = 12 if mtf["consensus"] == res["direction"] else 0
+        final_score = float(res["probability"]) + mtf_bonus + (15 if best_opt["FitsCapital"] else -25)
 
         results.append({
             "score": final_score,
-            "has_live_chain": has_live_chain,
-            "probability": float(res["probability"]),
-            "is_liquid": is_liquid,
-            "liquidity_status": liquidity_status,
-            "atr_pct": round(atr_pct, 2),
+            "has_live_chain": True,
+            "probability": round(float(res["probability"]), 1),
             "symbol": sym,
             "label": stock["LABEL"],
             "code": stock["CODE"],
             "result": res,
             "data": df_ind,
             "best_option": best_opt,
-            "vol_ratio": round(vol_ratio, 2),
-            "rsi": round(rsi_val, 1),
+            "fits_capital": best_opt["FitsCapital"],
         })
 
     progress.empty()
-    results = [r for r in results if r["has_live_chain"]]
-    results.sort(key=lambda x: (x["score"], x["probability"]), reverse=True)
 
-    # RA Best Pick: MUST have live Option Chain + Liquid + Directional + Fits Capital
-    actionable = [
-        r for r in results
-        if r["has_live_chain"] and r["is_liquid"] and r["result"]["direction"] in ("Bullish", "Bearish") and r["best_option"]["FitsCapital"]
-    ]
-    if not actionable:
-        actionable = [r for r in results if r["has_live_chain"] and r["result"]["direction"] in ("Bullish", "Bearish")]
-    top_pick = actionable[0] if actionable else (results[0] if results else None)
-    return results, top_pick
+    # Keep ONLY capital-fitting stocks if any exist (so table is clean & actionable)
+    fitting = [r for r in results if r["fits_capital"]]
+    final_list = fitting if fitting else results
+    final_list.sort(key=lambda x: (x["probability"], x["score"]), reverse=True)
+
+    # Limit top table to Top 8 Best Picks
+    final_list = final_list[:8]
+    top_pick = final_list[0] if final_list else None
+    return final_list, top_pick
 
 
 # ============================================================
@@ -790,18 +793,15 @@ if page == "Dashboard (Stock Prediction)":
             "100% Probability = Full solid color, 0% ke paas = Transparent"
         )
 
-        # Highlight the best single recommendation
+        # Highlight the single best recommendation
         top = state.get("top_pick")
         if top:
             opt = top["best_option"]
             st.info(
-                f"⭐ **Best Suggested Pick (High Liquidity + Momentum):** **{top['symbol']}** "
-                f"({top['result']['direction']} — {top['probability']}% Prob) | "
-                f"Option: **{opt['Strike']}** @ **₹{opt['Entry (₹)']}** | "
-                f"Lot Cost: **₹{opt['1 Lot Cost (₹)']:,.2f}** | "
-                f"Buy Lots: **{opt['MaxLots']}** | "
-                f"SL: **₹{opt['Stop Loss (₹)']}** | T1: **₹{opt['Target 1 (₹)']}** | "
-                f"Volume/Move: **{top['liquidity_status']}** (Vol {top['vol_ratio']}x, ATR {top['atr_pct']}%)"
+                f"⭐ **Best Pick:** **{top['symbol']}** ({top['result']['direction']} — {top['probability']:.1f}% Prob) | "
+                f"**{opt['Strike']}** @ **₹{opt['Entry (₹)']:.1f}** | "
+                f"1 Lot Cost: **₹{opt['1 Lot Cost (₹)']:,.1f}** | "
+                f"SL: **₹{opt['Stop Loss (₹)']:.1f}** | T1: **₹{opt['Target 1 (₹)']:.1f}**"
             )
 
         rows = []
@@ -811,26 +811,15 @@ if page == "Dashboard (Stock Prediction)":
                 "Stock": item["symbol"],
                 "Direction": item["result"]["direction"],
                 "Prob %": round(float(item["probability"]), 1),
-                "News": item["result"].get("news_sentiment", "Neutral"),
-                "15m %": round(float(item["result"].get("move_15m", 0.0)), 1),
-                "Liquidity": item["liquidity_status"],
-                "Vol Ratio": round(float(item["vol_ratio"]), 1),
-                "ATR %": round(float(item["atr_pct"]), 1),
                 "Option Strike": opt["Strike"],
-                "Prem Source": opt.get("PriceSource", "🟡 Est."),
-                "Prem (₹)": round(float(opt["Est. Premium (₹)"]), 1),
+                "Prem (₹)": round(float(opt["Entry (₹)"]), 1),
                 "1 Lot Cost (₹)": round(float(opt["1 Lot Cost (₹)"]), 1),
-                "Lots": int(opt["MaxLots"]),
                 "Entry / SL / T1": f"{opt['Entry (₹)']:.1f} / {opt['Stop Loss (₹)']:.1f} / {opt['Target 1 (₹)']:.1f}",
-                "Fits Capital": "✅ Yes" if opt["FitsCapital"] else "❌ No",
             })
 
         rank_df = pd.DataFrame(rows).sort_values("Prob %", ascending=False).reset_index(drop=True)
         styled_df = style_ranking_table(rank_df).format({
             "Prob %": "{:.1f}",
-            "15m %": "{:.1f}",
-            "Vol Ratio": "{:.1f}",
-            "ATR %": "{:.1f}",
             "Prem (₹)": "{:.1f}",
             "1 Lot Cost (₹)": "{:.1f}",
         })

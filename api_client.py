@@ -522,3 +522,132 @@ def parse_best_live_option_leg(chain_data, opt_type, capital, lot_size, min_delt
         pick = eligible.sort_values(by="1 Lot Cost (₹)", ascending=True).iloc[0].to_dict()
 
     return pick
+
+
+def fetch_batch_candles(token, codes, start, end, interval="1day", batch_size=5):
+    """
+    Fetch historical candles for multiple scrip codes in a SINGLE API request
+    (comma-separated `scrip-codes`), respecting INDstocks batch limits.
+    Returns dict: {code: DataFrame}.
+    """
+    results = {}
+    if not codes:
+        return results
+
+    for i in range(0, len(codes), batch_size):
+        chunk = [c for c in codes[i:i + batch_size] if c]
+        if not chunk:
+            continue
+        joined = ",".join(chunk)
+        try:
+            response = request_data(
+                token,
+                f"/market/historical/{interval}",
+                {
+                    "scrip-codes": joined,
+                    "start_time": int(start.timestamp() * 1000),
+                    "end_time": int(end.timestamp() * 1000),
+                },
+            )
+            payload = response.json()
+            if payload.get("success") is False:
+                continue
+            data_map = payload.get("data", {})
+            if not isinstance(data_map, dict):
+                continue
+
+            for code in chunk:
+                item = data_map.get(code)
+                if not item or not isinstance(item, dict):
+                    continue
+                rows = item.get("candles") or []
+                if not rows:
+                    continue
+                df = pd.DataFrame(rows)
+                df = df.rename(
+                    columns={
+                        "ts": "Time",
+                        "o": "Open",
+                        "h": "High",
+                        "l": "Low",
+                        "c": "Close",
+                        "v": "Volume",
+                    }
+                )
+                fields = ["Open", "High", "Low", "Close", "Volume"]
+                for field in fields:
+                    if field in df.columns:
+                        df[field] = pd.to_numeric(df[field], errors="coerce")
+                df["Time"] = pd.to_datetime(df["Time"], unit="s", utc=True).dt.tz_convert(IST)
+                df = df.dropna(subset=fields + ["Time"])
+                if not df.empty:
+                    results[code] = (
+                        df[["Time"] + fields]
+                        .sort_values("Time")
+                        .drop_duplicates("Time")
+                        .reset_index(drop=True)
+                    )
+        except Exception:
+            continue
+
+    return results
+
+
+def multi_timeframe_signal(token, code):
+    """
+    Combine 1-minute, 15-minute, and 1-hour (60minute) intraday candles
+    with the daily bias to confirm active momentum right now.
+    """
+    now = datetime.now(IST)
+    scores = {}
+    live_spot = None
+    move_15m = 0.0
+
+    for label, interval, lookback_days in [
+        ("1m", "1minute", 1),
+        ("15m", "15minute", 5),
+        ("1h", "60minute", 15),
+    ]:
+        try:
+            df = candles(token, code, now - timedelta(days=lookback_days), now, interval)
+            if df is None or len(df) < 5:
+                scores[label] = "Neutral"
+                continue
+            close = df["Close"]
+            ema9 = close.ewm(span=9, adjust=False).mean().iloc[-1]
+            ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
+            last_c = float(close.iloc[-1])
+            if label == "1m":
+                live_spot = last_c
+            if label == "15m":
+                prev_c = float(close.iloc[-2]) if len(close) >= 2 else last_c
+                move_15m = ((last_c - prev_c) / prev_c) * 100.0 if prev_c > 0 else 0.0
+
+            if last_c > ema9 and ema9 >= ema21:
+                scores[label] = "Bullish"
+            elif last_c < ema9 and ema9 <= ema21:
+                scores[label] = "Bearish"
+            else:
+                scores[label] = "Sideways"
+        except Exception:
+            scores[label] = "Neutral"
+
+    bull_count = sum(1 for v in scores.values() if v == "Bullish")
+    bear_count = sum(1 for v in scores.values() if v == "Bearish")
+    if bull_count >= 2:
+        consensus = "Bullish"
+    elif bear_count >= 2:
+        consensus = "Bearish"
+    else:
+        consensus = "Sideways"
+
+    return {
+        "live_spot": round(live_spot, 2) if live_spot else None,
+        "move_15m_pct": round(move_15m, 2),
+        "tf_1m": scores.get("1m", "Neutral"),
+        "tf_15m": scores.get("15m", "Neutral"),
+        "tf_1h": scores.get("1h", "Neutral"),
+        "consensus": consensus,
+        "bull_count": bull_count,
+        "bear_count": bear_count,
+    }

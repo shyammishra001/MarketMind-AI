@@ -168,6 +168,10 @@ with st.sidebar:
         ],
     )
 
+    fno_count = len(get_fno_option_symbols(state.get("fno_master"))) if "fno_master" in state else 0
+    if fno_count > 0:
+        st.caption(f"📊 F&O Universe Loaded: **{fno_count} stocks**")
+
     if st.button("Refresh F&O Master", use_container_width=True):
         state.pop("fno_master", None)
         state.pop("fno_master_date", None)
@@ -460,46 +464,66 @@ def scan_all_fno_live(capital):
     progress = st.progress(0.10, text=f"Step 1/3: Live Full Quotes fetching for all {len(codes)} NSE F&O stocks...")
 
     quotes_map = _safe_fetch_full_quotes(state.token, codes)
-    if not quotes_map:
-        progress.empty()
-        return [], None, {"scanned": len(codes), "reason": "Full Quotes API se live data nahi mila."}
-
+    feed_source = "Full Quotes API"
     sector_moves = {}
     quote_ranked = []
 
-    for code, q in quotes_map.items():
-        if code not in code_to_row:
-            continue
-        sym = code_to_row[code]["TRADING_SYMBOL"]
-        try:
-            ltp = float(q.get("live_price") or q.get("last_price") or q.get("close") or 0)
-            prev_c = float(q.get("prev_close") or q.get("previous_close") or q.get("day_open") or q.get("open") or ltp)
-            day_high = float(q.get("day_high") or q.get("high") or ltp)
-            day_low = float(q.get("day_low") or q.get("low") or ltp)
-            vol = float(q.get("volume") or 0)
-        except (TypeError, ValueError):
-            continue
+    if quotes_map:
+        for code, q in quotes_map.items():
+            if code not in code_to_row:
+                continue
+            sym = code_to_row[code]["TRADING_SYMBOL"]
+            try:
+                ltp = float(q.get("live_price") or q.get("last_price") or q.get("ltp") or q.get("close") or 0)
+                prev_c = float(q.get("prev_close") or q.get("previous_close") or q.get("day_open") or q.get("open") or ltp)
+                day_high = float(q.get("day_high") or q.get("high") or ltp)
+                day_low = float(q.get("day_low") or q.get("low") or ltp)
+                vol = float(q.get("volume") or 0)
+            except (TypeError, ValueError):
+                continue
 
-        if ltp <= 0 or prev_c <= 0:
-            continue
+            if ltp <= 0 or prev_c <= 0:
+                continue
 
-        chg_pct = ((ltp - prev_c) / prev_c) * 100.0
-        range_pct = ((day_high - day_low) / ltp) * 100.0 if ltp > 0 else 0.0
-        sec = str(q.get("sector") or get_stock_sector(sym)).upper()
-        sector_moves.setdefault(sec, []).append(chg_pct)
+            chg_pct = ((ltp - prev_c) / prev_c) * 100.0
+            range_pct = ((day_high - day_low) / ltp) * 100.0 if ltp > 0 else 0.0
+            sec = str(q.get("sector") or get_stock_sector(sym)).upper()
+            sector_moves.setdefault(sec, []).append(chg_pct)
 
-        if abs(chg_pct) > 5.5:
-            continue
+            if abs(chg_pct) > 5.5:
+                continue
 
-        pos_in_range = (ltp - day_low) / max(day_high - day_low, 1e-6)
-        dir_guess = "Bullish" if chg_pct >= 0 else "Bearish"
-        strength = abs(chg_pct) * 12.0 + range_pct * 4.0 + (np.log10(max(vol, 1.0)) * 3.0)
-        if dir_guess == "Bullish" and pos_in_range >= 0.65:
-            strength += 10.0
-        elif dir_guess == "Bearish" and pos_in_range <= 0.35:
-            strength += 10.0
+            pos_in_range = (ltp - day_low) / max(day_high - day_low, 1e-6)
+            dir_guess = "Bullish" if chg_pct >= 0 else "Bearish"
+            strength = abs(chg_pct) * 12.0 + range_pct * 4.0 + (np.log10(max(vol, 1.0)) * 3.0)
+            if dir_guess == "Bullish" and pos_in_range >= 0.65:
+                strength += 10.0
+            elif dir_guess == "Bearish" and pos_in_range <= 0.35:
+                strength += 10.0
 
-        quote_ranked.append((strength, dir_guess, code, chg_pct, sec))
+            quote_ranked.append((strength, dir_guess, code, chg_pct, sec))
+
+    # Automatic Candle Fallback if Full Quotes returned empty (e.g. market closed / endpoint limit)
+    if not quote_ranked:
+        feed_source = "5m Candle Fallback"
+        progress.progress(0.18, text=f"Full Quotes empty — 5-Min Candles se {len(codes)} F&O stocks scan ho rahe hain...")
+        end_fb = now()
+        fb_5m = fetch_batch_candles(state.token, codes, end_fb - timedelta(days=6), end_fb, interval="5minute", batch_size=5)
+        for code, df_5 in fb_5m.items():
+            feat = compute_intraday_features(df_5)
+            if not feat:
+                continue
+            sym = code_to_row[code]["TRADING_SYMBOL"]
+            sec = get_stock_sector(sym)
+            sector_moves.setdefault(sec, []).append(feat["day_chg_pct"])
+            q_sc, q_dr = quick_intraday_rank_score(feat)
+            if q_sc is None:
+                continue
+            quote_ranked.append((q_sc, q_dr, code, feat["day_chg_pct"], sec))
+
+    if not quote_ranked:
+        progress.empty()
+        return [], None, {"scanned": len(codes), "quotes_received": len(quotes_map), "reason": "Full Quotes aur 5m Candles dono se data nahi mila."}
 
     sector_avg = {s: float(np.mean(v)) for s, v in sector_moves.items() if v}
     quote_ranked.sort(key=lambda x: x[0], reverse=True)

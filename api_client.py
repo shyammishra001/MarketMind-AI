@@ -357,29 +357,51 @@ def get_nearest_expiry(token, fno_df, symbol):
 # ==============================================================================
 # OFFICIAL INDSTOCKS MARKET QUOTES API (UP TO 1000 INSTRUMENTS IN 1 REQUEST!)
 # ==============================================================================
-def fetch_full_quotes_batch(token, codes):
+def fetch_full_quotes_batch(token, codes, chunk_size=50):
     """
     Official INDstocks endpoint:
-    GET /market/quotes/full?scrip-codes=NSE_2885,NSE_27066,... (up to 1000 instruments per call!)
-    Scans ALL 200+ NSE F&O stocks in ONE SINGLE FAST API CALL (< 1 second)!
-    Returns dict: {code: quote_dict}
+    GET /market/quotes/full?scrip-codes=NSE_2885,NSE_27066,...
+    Chunks by 50 scrip-codes (4 fast calls for 200 F&O stocks, safe URL length & zero 429).
+    Returns dict: {code: quote_dict}. Propagates 401/403 auth errors immediately.
     """
     if not codes:
         return {}
     results = {}
-    # Chunk by 250 to keep URL length safe across proxies
-    for i in range(0, len(codes), 250):
-        chunk = [c for c in codes[i:i + 250] if c]
+    for i in range(0, len(codes), chunk_size):
+        chunk = [c for c in codes[i:i + chunk_size] if c]
         if not chunk:
             continue
-        resp = request_data(token, "/market/quotes/full", {"scrip-codes": ",".join(chunk)})
-        payload = resp.json()
-        data = payload.get("data", payload)
-        if isinstance(data, dict):
-            for code in chunk:
-                item = data.get(code)
-                if isinstance(item, dict):
-                    results[code] = item
+        try:
+            resp = request_data(token, "/market/quotes/full", {"scrip-codes": ",".join(chunk)})
+            payload = resp.json()
+            data = payload.get("data", payload)
+            if isinstance(data, dict):
+                for code in chunk:
+                    item = data.get(code) or data.get(code.split("_")[-1])
+                    if isinstance(item, dict):
+                        results[code] = item
+            time.sleep(0.18)
+        except MarketDataError as err:
+            msg = str(err).lower()
+            if "expire" in msg or "invalid" in msg:
+                raise
+            # On 429 wait briefly and retry once
+            if "limit" in msg:
+                time.sleep(1.0)
+                try:
+                    resp = request_data(token, "/market/quotes/full", {"scrip-codes": ",".join(chunk)})
+                    payload = resp.json()
+                    data = payload.get("data", payload)
+                    if isinstance(data, dict):
+                        for code in chunk:
+                            item = data.get(code) or data.get(code.split("_")[-1])
+                            if isinstance(item, dict):
+                                results[code] = item
+                except Exception:
+                    continue
+            continue
+        except Exception:
+            continue
     return results
 
 

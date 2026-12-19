@@ -451,96 +451,174 @@ def evaluate_pending():
 def scan_all_fno_live(capital):
     """
     TRUE LIVE INTRADAY-FIRST SCANNER ACROSS ALL 200+ NSE F&O STOCKS:
-    Step 1: Parallel batch-fetch LIVE 5-MINUTE candles for ALL 200+ F&O stocks (5/request, 4 workers)!
-            Computes live intraday % move (ATR%-normalized), live 5m volume shock, VWAP/ORB,
-            live intraday sector breadth %, and filters out Exhausted (>5.5%) & High-Wick Traps!
-    Step 2: On Top 16 LIVE intraday movers RIGHT NOW, fetches Daily context (S/R walls + Daily trend),
-            official INDstocks LIVE Option Chain, Exact Expiry Lot Size, Exact Live Quote LTP,
-            Delta >= 0.30, and 1-Lot Capital Fit!
-    Step 3: Returns Top 8 cleanest, non-trapped, capital-fitting Buy Signals ready to execute.
+    - Safe F&O matching with automatic fallback (never exits silently with 0 candidates!).
+    - Rate-limit-safe parallel batch fetching (max_workers=2 + 429 retry + single-code fallback).
+    - Auto-fallback: 5minute -> 15minute -> 1day so scanning works smoothly even on weekends/holidays!
+    - Always returns transparent scan diagnostics.
     """
     nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
     fno_syms = get_fno_option_symbols(fno_df)
 
+    candidates = pd.DataFrame()
     if fno_syms:
         candidates = nse_master[nse_master["TRADING_SYMBOL"].str.upper().isin(fno_syms)]
-    else:
-        candidates = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)]
+
+    # Safety Fallback: if F&O CSV format didn't intersect NSE master directly, use liquid F&O watchlist
+    if candidates.empty:
+        candidates = nse_master[nse_master["TRADING_SYMBOL"].str.upper().isin(TOP_FNO_WATCHLIST)]
 
     if candidates.empty:
-        return [], None, {"scanned": 0, "live_5m": 0}
+        return [], None, {
+            "scanned": 0,
+            "live_5m": 0,
+            "reason": "NSE master aur F&O list match nahi hui. Sidebar se 'Refresh F&O Master' dabayein.",
+        }
 
     codes = candidates["CODE"].tolist()
     code_to_row = {row["CODE"]: row for _, row in candidates.iterrows()}
 
-    progress = st.progress(0, text=f"LIVE 5-Min Scan: All {len(codes)} NSE F&O stocks...")
+    progress = st.progress(0, text=f"LIVE 5-Min Scan: {len(codes)} NSE F&O stocks...")
     end_dt = now()
-    start_5m = end_dt - timedelta(days=4)
+    # 6-day lookback guarantees Friday's full 5m data even on Sat/Sun/Mon morning or long weekends!
+    start_5m = end_dt - timedelta(days=6)
 
     batch_size = 5
     chunks = [codes[i:i + batch_size] for i in range(0, len(codes), batch_size)]
     map_5m = {}
     auth_error = None
+    used_interval = "5minute"
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {
-            executor.submit(fetch_batch_candles, state.token, chunk, start_5m, end_dt, "5minute", batch_size): idx
-            for idx, chunk in enumerate(chunks)
-        }
-        done_count = 0
-        total_chunks = max(1, len(chunks))
-        for fut in as_completed(futures):
-            done_count += 1
-            try:
-                part = fut.result()
-                if part:
-                    map_5m.update(part)
-            except MarketDataError as err:
-                auth_error = str(err)
-            except Exception:
-                pass
-            progress.progress(
-                min(0.45, done_count / total_chunks * 0.45),
-                text=f"Live 5-Min Data: {len(map_5m)}/{len(codes)} F&O stocks scanned...",
-            )
+    # Probe FIRST batch to verify 5minute works; if empty, auto-switch to 15minute
+    if chunks:
+        try:
+            probe = fetch_batch_candles(state.token, chunks[0], start_5m, end_dt, "5minute", batch_size)
+            if probe:
+                map_5m.update(probe)
+            else:
+                probe15 = fetch_batch_candles(state.token, chunks[0], end_dt - timedelta(days=10), end_dt, "15minute", batch_size)
+                if probe15:
+                    used_interval = "15minute"
+                    start_5m = end_dt - timedelta(days=10)
+                    map_5m.update(probe15)
+        except MarketDataError as err:
+            progress.empty()
+            raise err
+
+    remaining_chunks = chunks[1:]
+    if remaining_chunks:
+        # Use max_workers=2 so INDstocks API rate limit (429) is respected cleanly
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = {
+                executor.submit(fetch_batch_candles, state.token, chunk, start_5m, end_dt, used_interval, batch_size): idx
+                for idx, chunk in enumerate(remaining_chunks)
+            }
+            done_count = 1
+            total_chunks = max(1, len(chunks))
+            for fut in as_completed(futures):
+                done_count += 1
+                try:
+                    part = fut.result()
+                    if part:
+                        map_5m.update(part)
+                except MarketDataError as err:
+                    auth_error = str(err)
+                except Exception:
+                    pass
+                progress.progress(
+                    min(0.45, done_count / total_chunks * 0.45),
+                    text=f"Live {used_interval} Data: {len(map_5m)}/{len(codes)} F&O stocks scanned...",
+                )
 
     if auth_error:
         progress.empty()
         raise MarketDataError(auth_error)
 
+    # Ultimate Fallback: if intraday candles returned 0 (e.g. broker maintenance), scan on 1day candles!
+    daily_fallback_mode = False
+    daily_map = {}
     if not map_5m:
-        progress.empty()
-        return [], None, {"scanned": len(codes), "live_5m": 0}
+        daily_fallback_mode = True
+        progress.progress(0.20, text="Intraday feed silent hai — Daily candles se F&O scan ho raha hai...")
+        start_d = end_dt - timedelta(days=365)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = {
+                executor.submit(fetch_batch_candles, state.token, chunk, start_d, end_dt, "1day", batch_size): idx
+                for idx, chunk in enumerate(chunks)
+            }
+            done_count = 0
+            total_chunks = max(1, len(chunks))
+            for fut in as_completed(futures):
+                done_count += 1
+                try:
+                    part = fut.result()
+                    if part:
+                        daily_map.update(part)
+                except MarketDataError as err:
+                    auth_error = str(err)
+                except Exception:
+                    pass
+                progress.progress(
+                    min(0.45, done_count / total_chunks * 0.45),
+                    text=f"Daily Data: {len(daily_map)}/{len(codes)} F&O stocks fetched...",
+                )
+        if auth_error:
+            progress.empty()
+            raise MarketDataError(auth_error)
+        if not daily_map:
+            progress.empty()
+            return [], None, {
+                "scanned": len(codes),
+                "live_5m": 0,
+                "reason": "INDstocks API se koi candle data nahi mila (Token expire ya 429 rate-limit ho sakta hai).",
+            }
 
-    # Compute LIVE INTRADAY Sector Breadth % & Rank EVERY F&O stock on LIVE 5-min momentum!
+    # Rank candidates
     sector_live_moves = {}
     live_scored = []
-    for code, df_5m in map_5m.items():
-        feat = compute_intraday_features(df_5m)
-        if not feat:
-            continue
-        sym = code_to_row[code]["TRADING_SYMBOL"]
-        sec = get_stock_sector(sym)
-        sector_live_moves.setdefault(sec, []).append(feat["day_chg_pct"])
 
-        q_score, q_dir = quick_intraday_rank_score(feat)
-        if q_score is None:
-            continue
-        live_scored.append((q_score, q_dir, code, feat))
+    if not daily_fallback_mode:
+        for code, df_5m in map_5m.items():
+            feat = compute_intraday_features(df_5m)
+            if not feat:
+                continue
+            sym = code_to_row[code]["TRADING_SYMBOL"]
+            sec = get_stock_sector(sym)
+            sector_live_moves.setdefault(sec, []).append(feat["day_chg_pct"])
+
+            q_score, q_dir = quick_intraday_rank_score(feat)
+            if q_score is None:
+                continue
+            live_scored.append((q_score, q_dir, code, feat))
+    else:
+        for code, df_d in daily_map.items():
+            if len(df_d) < 80:
+                continue
+            try:
+                df_ind = add_indicators(df_d)
+                res_d = predict(df_ind)
+                if res_d["direction"] in ("Bullish", "Bearish"):
+                    sym = code_to_row[code]["TRADING_SYMBOL"]
+                    chg = float(df_ind.iloc[-1]["ChangePct"]) if pd.notna(df_ind.iloc[-1]["ChangePct"]) else 0.0
+                    sector_live_moves.setdefault(get_stock_sector(sym), []).append(chg)
+                    live_scored.append((float(res_d["probability"]), res_d["direction"], code, None))
+            except Exception:
+                continue
 
     live_sector_avg = {sec: float(np.mean(vals)) for sec, vals in sector_live_moves.items() if vals}
     live_scored.sort(key=lambda x: x[0], reverse=True)
 
-    # Step 2: Deep RA Verification on Top 16 LIVE Movers (Daily S/R + Option Chain + Exact Lot + Live LTP)
+    # Step 2: Deep RA Verification on Top 16 Movers (Daily S/R + Live Option Chain + Exact Lot + Live LTP)
     top_live = live_scored[:16]
     top_codes = [x[2] for x in top_live]
 
-    progress.progress(0.50, text=f"Fetching Daily S/R & Trend for Top {len(top_codes)} Live Movers...")
-    daily_map = fetch_batch_candles(
-        state.token, top_codes, end_dt - timedelta(days=365), end_dt, interval="1day", batch_size=5
-    )
+    if not daily_fallback_mode and top_codes:
+        progress.progress(0.50, text=f"Fetching Daily S/R & Trend for Top {len(top_codes)} Live Movers...")
+        daily_map = fetch_batch_candles(
+            state.token, top_codes, end_dt - timedelta(days=365), end_dt, interval="1day", batch_size=5
+        )
 
     results = []
+    trapped_backup = []
     t_len = max(1, len(top_live))
 
     for i, (q_score, q_dir, code, intra_feat) in enumerate(top_live):
@@ -551,7 +629,6 @@ def scan_all_fno_live(capital):
             text=f"Verifying Live Option Chain, Delta & Exact Lot: {sym} ({i + 1}/{t_len})...",
         )
 
-        # Daily indicators & trend confirmation (for S/R Wall Trap + Hybrid Consensus)
         df_daily = daily_map.get(code)
         if df_daily is not None and len(df_daily) >= 80:
             try:
@@ -560,26 +637,27 @@ def scan_all_fno_live(capital):
                 daily_row = df_ind.iloc[-1]
             except Exception:
                 df_ind = df_daily
-                daily_res = {"direction": q_dir, "probability": 55.0, "bullish": 55.0, "bearish": 45.0, "sideways": 0.0, "entry": intra_feat["close"], "stop_loss": intra_feat["vwap"], "target1": intra_feat["close"], "target2": intra_feat["close"], "reason": "Intraday Momentum Lead."}
+                spot_ref = intra_feat["close"] if intra_feat else float(df_daily.iloc[-1]["Close"])
+                daily_res = {"direction": q_dir, "probability": 55.0, "bullish": 55.0, "bearish": 45.0, "sideways": 0.0, "entry": spot_ref, "stop_loss": spot_ref, "target1": spot_ref, "target2": spot_ref, "reason": "Intraday Momentum Lead."}
                 daily_row = None
         else:
-            df_ind = map_5m[code]
-            daily_res = {"direction": q_dir, "probability": 55.0, "bullish": 55.0, "bearish": 45.0, "sideways": 0.0, "entry": intra_feat["close"], "stop_loss": intra_feat["vwap"], "target1": intra_feat["close"], "target2": intra_feat["close"], "reason": "Intraday Momentum Lead."}
+            df_ind = map_5m.get(code, pd.DataFrame())
+            spot_ref = intra_feat["close"] if intra_feat else 0.0
+            daily_res = {"direction": q_dir, "probability": 55.0, "bullish": 55.0, "bearish": 45.0, "sideways": 0.0, "entry": spot_ref, "stop_loss": spot_ref, "target1": spot_ref, "target2": spot_ref, "reason": "Intraday Momentum Lead."}
             daily_row = None
 
-        # Fetch official Live Option Chain + Exact Expiry Lot Size + Live Quote LTP
         best_opt, chain_df, _ = get_verified_option_setup(
             state.token, fno_df, sym, code, q_dir, capital, strike_count=5
         )
         if not best_opt:
             continue
 
-        # Option Chain OI Summary + 15-min Unwinding Check
-        oi_sum = summarize_option_chain_oi(best_opt.get("RawChainData"), intra_feat["close"])
+        spot_now = intra_feat["close"] if intra_feat else float(daily_res["entry"])
+        oi_sum = summarize_option_chain_oi(best_opt.get("RawChainData"), spot_now)
         prev_snap = db.get_previous_oi_snapshot(sym, best_opt["Expiry"])
         if oi_sum.get("valid"):
             db.save_oi_snapshot(
-                sym, best_opt["Expiry"], intra_feat["close"],
+                sym, best_opt["Expiry"], spot_now,
                 oi_sum["total_ce_oi"], oi_sum["total_pe_oi"],
                 oi_sum["atm_ce_oi"], oi_sum["atm_pe_oi"],
                 oi_sum["atm_ce_iv"], oi_sum["atm_pe_iv"],
@@ -596,23 +674,18 @@ def scan_all_fno_live(capital):
             sector_chg_pct=sec_chg,
         )
 
-        # Hard trap filter: never recommend trapped setups!
-        if blast["is_trapped"]:
-            continue
-
         final_dir = blast["blast_direction"]
-        if final_dir != q_dir:
+        if final_dir != q_dir and final_dir in ("Bullish", "Bearish"):
             best_opt2, chain_df2, _ = get_verified_option_setup(
                 state.token, fno_df, sym, code, final_dir, capital, strike_count=5
             )
             if best_opt2:
                 best_opt, chain_df = best_opt2, chain_df2
 
-        # Enforce active option liquidity & Delta >= 0.30 preference
         delta_ok = (best_opt["Est. Delta"] == 0.0) or (best_opt["Est. Delta"] >= 0.30)
         score_sort = blast["hybrid_score_pct"] + (15 if best_opt["FitsCapital"] else -30) + (8 if delta_ok else -10)
 
-        results.append({
+        entry_item = {
             "score": score_sort,
             "display_score": round(float(blast["hybrid_score_pct"]), 1),
             "direction": final_dir,
@@ -626,22 +699,30 @@ def scan_all_fno_live(capital):
             "best_option": best_opt,
             "option_chain_df": chain_df,
             "fits_capital": best_opt["FitsCapital"],
-        })
+        }
+
+        if blast["is_trapped"]:
+            trapped_backup.append(entry_item)
+        else:
+            results.append(entry_item)
 
     progress.empty()
 
-    # Strictly prefer setups that fit user's Capital (1 Lot Cost <= Capital)
-    fitting = [r for r in results if r["fits_capital"]]
-    final_list = fitting if fitting else results
+    # Prefer non-trapped setups; if ALL 16 had a mild wall/trap warning (e.g. quiet close), show flagged watchlist instead of blank screen
+    pool = results if results else trapped_backup
+    fitting = [r for r in pool if r["fits_capital"]]
+    final_list = fitting if fitting else pool
     final_list.sort(key=lambda x: (x["display_score"], x["score"]), reverse=True)
     final_list = final_list[:8]
 
     stats = {
         "scanned": len(codes),
-        "live_5m": len(map_5m),
+        "live_5m": len(map_5m) if not daily_fallback_mode else len(daily_map),
+        "interval_used": "1day (Fallback)" if daily_fallback_mode else used_interval,
         "active_movers": len(live_scored),
         "verified_clean": len(results),
         "capital_fit": len(fitting),
+        "reason": "" if final_list else "Top movers ka Live Option Chain INDstocks API se nahi mila (Market band ya F&O Master refresh karein).",
     }
     return final_list, (final_list[0] if final_list else None), stats
 
@@ -696,7 +777,12 @@ if page == "Dashboard (Stock Prediction)":
                 except Exception:
                     pass
             else:
-                st.warning("Abhi koi trap-free, high-liquidity F&O option setup verify nahi hua. Capital ya market hours check karke dobara scan karein.")
+                diag = scan_stats or {}
+                st.warning(
+                    f"Scan complete hua par koi final setup nahi mila. "
+                    f"Reason: {diag.get('reason', 'No live option chain match')} "
+                    f"(Scanned: {diag.get('scanned', 0)} | Candles: {diag.get('live_5m', 0)} | Movers: {diag.get('active_movers', 0)})"
+                )
         except MarketDataError as err:
             st.error(str(err))
 

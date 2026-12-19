@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timedelta
 from io import BytesIO
 import re
@@ -160,27 +161,52 @@ def instrument_master(token):
 
 def _extract_underlying_from_trading_symbol(val):
     """
-    Safely extract base underlying symbol from F&O trading symbol strings like:
-    'SWIGGY-Dec2026-220-CE', 'SWIGGY 29 DEC 220 CE', 'SWIGGY26DEC220CE', '360ONE26DEC1240PE', 'M&M-Dec2026-3400-PE'.
+    Safely extract base NSE underlying symbol from ANY broker F&O string format:
+    - 'SWIGGY' -> 'SWIGGY'
+    - 'BAJAJ-AUTO' -> 'BAJAJ-AUTO'
+    - 'SWIGGY-Dec2026-220-CE' -> 'SWIGGY'
+    - 'BAJAJ-AUTO-Dec2026-9000-CE' -> 'BAJAJ-AUTO'
+    - 'SWIGGY 29 DEC 220 CE' -> 'SWIGGY'
+    - 'SWIGGY26DEC220CE' / '360ONE26DEC1240PE' / 'M&M26DEC3400PE' -> 'SWIGGY' / '360ONE' / 'M&M'
+    - 'SWIGGY_29DEC26_220_CE' -> 'SWIGGY'
     """
     s = str(val or "").strip().upper()
-    if not s:
+    if not s or s == "NAN":
         return ""
-    if "-" in s:
-        return s.split("-")[0].strip()
+
+    # 1. Strip spaces: take first token (e.g. 'SWIGGY 29 DEC 220 CE' -> 'SWIGGY')
     if " " in s:
-        return s.split(" ")[0].strip()
-    # Pattern like SWIGGY26DEC220CE or 360ONE26DEC1240PE -> split before 2-digit year + 3-letter month
-    m = re.match(r"^([A-Z0-9&_-]+?)\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)", s)
-    if m:
-        return m.group(1).strip()
+        s = s.split(" ")[0].strip()
+
+    # 2. Strip underscore-delimited contracts (e.g. 'SWIGGY_29DEC26_220_CE')
+    if "_" in s:
+        s = s.split("_")[0].strip()
+
+    # 3. Strip hyphen-delimited contracts while preserving symbols like 'BAJAJ-AUTO', 'MCDOWELL-N', 'M&MFIN'
+    if "-" in s:
+        # Split before a month/date/expiry segment like -DEC2026, -29DEC, -2026, -FUT, -EQ
+        m_dash = re.match(
+            r"^([A-Z0-9&]+(?:-[A-Z]+)?)-(?:\d{1,4}|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|FUT|EQ|CE|PE)",
+            s,
+        )
+        if m_dash:
+            s = m_dash.group(1).strip()
+
+    # 4. Strip compact NSE contract suffix: <SYMBOL><2-digit day/yr><MON>...
+    m_compact = re.match(
+        r"^([A-Z0-9&_-]+?)\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)",
+        s,
+    )
+    if m_compact:
+        return m_compact.group(1).rstrip("-_").strip()
+
     return s
 
 
 def normalize_fno_master(df):
     """
-    Normalize INDstocks F&O master DataFrame ONCE on load so expiry, strike,
-    option_type, underlying symbol, and lot size are 100% consistent and exact.
+    Normalize INDstocks F&O master DataFrame ONCE on load so underlying symbol,
+    expiry, strike, option_type, and lot size are 100% consistent across any CSV format.
     """
     if df is None or df.empty:
         return pd.DataFrame()
@@ -188,14 +214,24 @@ def normalize_fno_master(df):
     out = df.copy()
     out.columns = out.columns.str.strip().str.upper()
 
-    # 1. Detect underlying symbol column
+    # 1. Detect underlying symbol column (ALWAYS normalize via extractor so full contract strings become clean symbols!)
     sym_col = next(
-        (c for c in ["UNDERLYING_SYMBOL", "UNDERLYING", "SYMBOL_NAME", "SYMBOL", "SEM_TRADING_SYMBOL", "TRADING_SYMBOL"] if c in out.columns),
+        (
+            c
+            for c in [
+                "UNDERLYING_SYMBOL",
+                "UNDERLYING",
+                "SYMBOL_NAME",
+                "SYMBOL",
+                "SEM_TRADING_SYMBOL",
+                "TRADING_SYMBOL",
+                "CUSTOM_SYMBOL",
+            ]
+            if c in out.columns
+        ),
         None,
     )
-    if sym_col in ("UNDERLYING_SYMBOL", "UNDERLYING", "SYMBOL_NAME", "SYMBOL"):
-        out["_UNDERLYING"] = out[sym_col].fillna("").astype(str).str.strip().str.upper()
-    elif sym_col:
+    if sym_col:
         out["_UNDERLYING"] = out[sym_col].apply(_extract_underlying_from_trading_symbol)
     else:
         out["_UNDERLYING"] = ""
@@ -206,7 +242,14 @@ def normalize_fno_master(df):
         None,
     )
     if exp_col:
-        parsed_exp = pd.to_datetime(out[exp_col], errors="coerce", format="mixed")
+        raw_exp = out[exp_col].fillna("").astype(str).str.strip()
+        # Handle both date strings and unix timestamps safely
+        parsed_exp = pd.to_datetime(raw_exp, errors="coerce", format="mixed")
+        if parsed_exp.isna().mean() > 0.5:
+            num_exp = pd.to_numeric(raw_exp, errors="coerce")
+            if num_exp.notna().any() and num_exp.median() > 1e9:
+                unit = "ms" if num_exp.median() > 1e12 else "s"
+                parsed_exp = pd.to_datetime(num_exp, unit=unit, utc=True, errors="coerce").dt.tz_convert(IST).dt.tz_localize(None)
         out["_EXP_DT"] = parsed_exp
         out["_EXP_ISO"] = parsed_exp.dt.strftime("%Y-%m-%d").fillna("")
     else:
@@ -220,15 +263,21 @@ def normalize_fno_master(df):
     )
     if opt_col:
         out["_OPT_TYPE"] = out[opt_col].fillna("").astype(str).str.strip().str.upper()
-    elif "TRADING_SYMBOL" in out.columns:
-        ts = out["TRADING_SYMBOL"].fillna("").astype(str).str.strip().str.upper()
-        out["_OPT_TYPE"] = ts.apply(
-            lambda x: "CE" if (x.endswith("CE") or x.endswith("CALL")) else ("PE" if (x.endswith("PE") or x.endswith("PUT")) else "")
-        )
     else:
         out["_OPT_TYPE"] = ""
 
-    # Normalize CALL/PUT to CE/PE
+    # Backfill option type from TRADING_SYMBOL / CUSTOM_SYMBOL if blank
+    ts_source = next((c for c in ["TRADING_SYMBOL", "CUSTOM_SYMBOL", "SEM_TRADING_SYMBOL"] if c in out.columns), None)
+    if ts_source:
+        blank_mask = ~out["_OPT_TYPE"].isin(["CE", "PE", "CALL", "PUT"])
+        if blank_mask.any():
+            ts = out.loc[blank_mask, ts_source].fillna("").astype(str).str.strip().str.upper()
+            out.loc[blank_mask, "_OPT_TYPE"] = ts.apply(
+                lambda x: "CE"
+                if (x.endswith("CE") or x.endswith(" CE") or x.endswith("CALL") or "-CE" in x)
+                else ("PE" if (x.endswith("PE") or x.endswith(" PE") or x.endswith("PUT") or "-PE" in x) else "")
+            )
+
     out["_OPT_TYPE"] = out["_OPT_TYPE"].replace({"CALL": "CE", "PUT": "PE"})
 
     # 4. Detect strike price column
@@ -241,7 +290,7 @@ def normalize_fno_master(df):
     else:
         out["_STRIKE_NUM"] = float("nan")
 
-    # 5. Detect lot size column dynamically (exact priority order)
+    # 5. Detect lot size column dynamically
     preferred_lot_cols = [
         "LOT_SIZE",
         "SEM_LOT_UNITS",
@@ -273,6 +322,9 @@ def normalize_fno_master(df):
     else:
         out["_EXCH"] = "NFO"
 
+    out.attrs["sym_col"] = sym_col or ""
+    out.attrs["lot_col"] = lot_col or ""
+    out.attrs["exp_col"] = exp_col or ""
     return out
 
 
@@ -778,73 +830,120 @@ def get_verified_option_setup(token, fno_df, symbol, code, direction, capital, s
     return best, chain_df, None
 
 
+def _parse_candle_rows(rows):
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).rename(
+        columns={
+            "ts": "Time",
+            "o": "Open",
+            "h": "High",
+            "l": "Low",
+            "c": "Close",
+            "v": "Volume",
+        }
+    )
+    fields = ["Open", "High", "Low", "Close", "Volume"]
+    for field in fields:
+        if field in df.columns:
+            df[field] = pd.to_numeric(df[field], errors="coerce")
+    df["Time"] = pd.to_datetime(df["Time"], unit="s", utc=True).dt.tz_convert(IST)
+    df = df.dropna(subset=fields + ["Time"])
+    if df.empty:
+        return pd.DataFrame()
+    return (
+        df[["Time"] + fields]
+        .sort_values("Time")
+        .drop_duplicates("Time")
+        .reset_index(drop=True)
+    )
+
+
 def fetch_batch_candles(token, codes, start, end, interval="1day", batch_size=5):
     """
-    Fetch historical candles for multiple scrip codes in a SINGLE API request
-    (comma-separated `scrip-codes`). Propagates 401/403 auth errors immediately.
+    Fetch historical candles for multiple scrip codes in batched requests with:
+    1) Automatic HTTP 429 rate-limit backoff & retry.
+    2) Automatic single-code fallback if INDstocks rejects multi-code requests on intraday intervals.
+    Propagates 401/403 auth errors immediately so expired tokens are never hidden.
     """
     results = {}
     if not codes:
         return results
 
+    params_base = {
+        "start_time": int(start.timestamp() * 1000),
+        "end_time": int(end.timestamp() * 1000),
+    }
+
     for i in range(0, len(codes), batch_size):
         chunk = [c for c in codes[i:i + batch_size] if c]
         if not chunk:
             continue
-        joined = ",".join(chunk)
-        try:
-            response = request_data(
-                token,
-                f"/market/historical/{interval}",
-                {
-                    "scrip-codes": joined,
-                    "start_time": int(start.timestamp() * 1000),
-                    "end_time": int(end.timestamp() * 1000),
-                },
-            )
-            payload = response.json()
-            if payload.get("success") is False:
-                continue
-            data_map = payload.get("data", {})
-            if not isinstance(data_map, dict):
-                continue
 
-            for code in chunk:
-                item = data_map.get(code)
-                if not item or not isinstance(item, dict):
-                    continue
-                rows = item.get("candles") or []
-                if not rows:
-                    continue
-                df = pd.DataFrame(rows).rename(
-                    columns={
-                        "ts": "Time",
-                        "o": "Open",
-                        "h": "High",
-                        "l": "Low",
-                        "c": "Close",
-                        "v": "Volume",
-                    }
+        chunk_ok = False
+        joined = ",".join(chunk)
+        for attempt in range(2):
+            try:
+                response = request_data(
+                    token,
+                    f"/market/historical/{interval}",
+                    {"scrip-codes": joined, **params_base},
                 )
-                fields = ["Open", "High", "Low", "Close", "Volume"]
-                for field in fields:
-                    if field in df.columns:
-                        df[field] = pd.to_numeric(df[field], errors="coerce")
-                df["Time"] = pd.to_datetime(df["Time"], unit="s", utc=True).dt.tz_convert(IST)
-                df = df.dropna(subset=fields + ["Time"])
-                if not df.empty:
-                    results[code] = (
-                        df[["Time"] + fields]
-                        .sort_values("Time")
-                        .drop_duplicates("Time")
-                        .reset_index(drop=True)
+                payload = response.json()
+                if payload.get("success") is False:
+                    break
+                data_map = payload.get("data", {})
+                if isinstance(data_map, dict):
+                    for code in chunk:
+                        item = data_map.get(code)
+                        if isinstance(item, dict):
+                            df = _parse_candle_rows(item.get("candles") or [])
+                            if not df.empty:
+                                results[code] = df
+                                chunk_ok = True
+                break
+            except MarketDataError as err:
+                msg = str(err).lower()
+                if "expire" in msg or "invalid" in msg:
+                    raise
+                if "limit" in msg and attempt == 0:
+                    time.sleep(1.2)
+                    continue
+                break
+            except Exception:
+                break
+
+        # Fallback: if multi-code chunk returned nothing (e.g. intraday endpoint only accepts 1 scrip-code),
+        # retry individual codes gently with pacing.
+        if not chunk_ok and len(chunk) > 1:
+            for code in chunk:
+                try:
+                    response = request_data(
+                        token,
+                        f"/market/historical/{interval}",
+                        {"scrip-codes": code, **params_base},
                     )
-        except MarketDataError as err:
-            if "expire" in str(err).lower() or "invalid" in str(err).lower():
-                raise
-            continue
-        except Exception:
-            continue
+                    payload = response.json()
+                    if payload.get("success") is False:
+                        continue
+                    data_map = payload.get("data", {})
+                    item = data_map.get(code) if isinstance(data_map, dict) else None
+                    if isinstance(item, dict):
+                        df = _parse_candle_rows(item.get("candles") or [])
+                        if not df.empty:
+                            results[code] = df
+                    time.sleep(0.08)
+                except MarketDataError as err:
+                    msg = str(err).lower()
+                    if "expire" in msg or "invalid" in msg:
+                        raise
+                    if "limit" in msg:
+                        time.sleep(1.0)
+                    continue
+                except Exception:
+                    continue
+
+        time.sleep(0.10)
 
     return results
 

@@ -264,19 +264,26 @@ def evaluate_momentum_blast(
     ce_iv_rising = True
     pe_iv_rising = True
 
-    if oi_summary and oi_summary.get("valid") and prev_oi_snap:
-        if prev_oi_snap["total_ce_oi"] > 0:
-            ce_oi_chg_pct = ((oi_summary["total_ce_oi"] - prev_oi_snap["total_ce_oi"]) / prev_oi_snap["total_ce_oi"]) * 100.0
-        if prev_oi_snap["total_pe_oi"] > 0:
-            pe_oi_chg_pct = ((oi_summary["total_pe_oi"] - prev_oi_snap["total_pe_oi"]) / prev_oi_snap["total_pe_oi"]) * 100.0
-        prev_tot = prev_oi_snap["total_ce_oi"] + prev_oi_snap["total_pe_oi"]
-        cur_tot = oi_summary["total_ce_oi"] + oi_summary["total_pe_oi"]
-        if prev_tot > 0:
-            tot_oi_chg_pct = ((cur_tot - prev_tot) / prev_tot) * 100.0
-        if prev_oi_snap["atm_ce_iv"] > 0:
-            ce_iv_rising = oi_summary["atm_ce_iv"] >= (prev_oi_snap["atm_ce_iv"] * 0.98)
-        if prev_oi_snap["atm_pe_iv"] > 0:
-            pe_iv_rising = oi_summary["atm_pe_iv"] >= (prev_oi_snap["atm_pe_iv"] * 0.98)
+    if oi_summary and oi_summary.get("valid"):
+        if prev_oi_snap:
+            if prev_oi_snap["total_ce_oi"] > 0:
+                ce_oi_chg_pct = ((oi_summary["total_ce_oi"] - prev_oi_snap["total_ce_oi"]) / prev_oi_snap["total_ce_oi"]) * 100.0
+            if prev_oi_snap["total_pe_oi"] > 0:
+                pe_oi_chg_pct = ((oi_summary["total_pe_oi"] - prev_oi_snap["total_pe_oi"]) / prev_oi_snap["total_pe_oi"]) * 100.0
+            prev_tot = prev_oi_snap["total_ce_oi"] + prev_oi_snap["total_pe_oi"]
+            cur_tot = oi_summary["total_ce_oi"] + oi_summary["total_pe_oi"]
+            if prev_tot > 0:
+                tot_oi_chg_pct = ((cur_tot - prev_tot) / prev_tot) * 100.0
+            if prev_oi_snap["atm_ce_iv"] > 0:
+                ce_iv_rising = oi_summary["atm_ce_iv"] >= (prev_oi_snap["atm_ce_iv"] * 0.98)
+            if prev_oi_snap["atm_pe_iv"] > 0:
+                pe_iv_rising = oi_summary["atm_pe_iv"] >= (prev_oi_snap["atm_pe_iv"] * 0.98)
+        else:
+            # Official INDstocks Option Chain provides `previous_oi` -> real day OI change even on 1st scan!
+            ce_oi_chg_pct = oi_summary.get("ce_oi_chg_day_pct")
+            pe_oi_chg_pct = oi_summary.get("pe_oi_chg_day_pct")
+            if ce_oi_chg_pct is not None and pe_oi_chg_pct is not None:
+                tot_oi_chg_pct = (ce_oi_chg_pct + pe_oi_chg_pct) / 2.0
 
     pcr_oi = oi_summary.get("pcr_oi", 1.0) if oi_summary else 1.0
 

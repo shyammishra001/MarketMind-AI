@@ -8,12 +8,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import api_client
 import database as db
 from api_client import (
     MarketDataError,
     fetch_batch_candles,
     fetch_exact_ltp_quote,
-    fetch_full_quotes_batch,
     fetch_intraday_5m_candles,
     fno_master,
     get_fno_option_symbols,
@@ -120,7 +120,7 @@ if not check_session():
     left, center, right = st.columns([1, 2, 1])
     with center:
         st.title("MarketMind AI — Senior RA Desk")
-        st.caption("Official INDstocks API • 1-Second 200+ F&O Full Quotes Scan • Exact Lot & Live Option Chain")
+        st.caption("All 200+ F&O Live Scanner • 100% Percentage-Normalized • Exact Exchange Lot & Live LTP")
 
         with st.form("login", clear_on_submit=True):
             token = st.text_input("INDmoney / INDstocks Access Token", type="password")
@@ -143,7 +143,7 @@ if not check_session():
 try:
     db.initialize()
 except Exception:
-    st.error("Database connect nahi hua. Search record save nahi ho sakta.")
+    st.error("Local storage initialize nahi hua.")
     st.stop()
 
 
@@ -157,18 +157,13 @@ with st.sidebar:
     win_status = "🟢 Active Momentum Window" if is_in_momentum_window(now()) else "🟡 Off-Peak (Best: 9:30–11:30 / 1:30–2:45)"
     st.caption(win_status)
 
-    if db.is_persistent_cloud_db():
-        st.success("🗄️ Cloud DB Connected (Permanent Memory)")
-    else:
-        st.warning("⚠️ Local SQLite mode: GitHub update ke baad Streamlit Cloud local file reset karta hai. Permanent memory ke liye Streamlit Secrets mein DATABASE_URL daalein ya neeche se Backup download karein.")
-
     page = st.radio(
         "Menu",
         [
             "Dashboard (Stock Prediction)",
-            "Saved Signals & History",
-            "Paper Trade Lab (Zero Risk)",
             "1-Week Strategy Backtest Lab",
+            "Paper Trade Lab (Zero Risk)",
+            "Search History",
             "Performance",
         ],
     )
@@ -178,34 +173,19 @@ with st.sidebar:
         state.pop("fno_master_date", None)
         st.rerun()
 
-    st.download_button(
-        "💾 Download Memory Backup (JSON)",
-        data=db.export_backup_json(),
-        file_name="marketmind_memory_backup.json",
-        mime="application/json",
-        use_container_width=True,
-    )
-    uploaded_bak = st.file_uploader("Restore Memory Backup", type=["json"], label_visibility="collapsed")
-    if uploaded_bak is not None:
-        try:
-            cnt = db.import_backup_json(uploaded_bak.getvalue())
-            st.success(f"{cnt} saved records restore ho gaye!")
-        except Exception:
-            st.error("Backup file valid nahi hai.")
-
     st.button("Logout", on_click=logout, use_container_width=True)
 
 
-# Load Equity Master & F&O Master (NEVER cache empty fno_df!)
+# Load Equity Master & F&O Master (never cache an empty fno_df)
 try:
     if "master" not in state or state.get("master_date") != now().date():
-        with st.spinner("NSE Stock Master load ho rahi hai..."):
+        with st.spinner("NSE Stock list load ho rahi hai..."):
             state.master = instrument_master(state.token)
             state.master_date = now().date()
     master = state.master
 
     if "fno_master" not in state or state.get("fno_master_date") != now().date() or state.fno_master.empty:
-        with st.spinner("INDstocks NSE F&O Master (SYMBOL_NAME & LOT_UNITS) load ho rahi hai..."):
+        with st.spinner("NSE F&O Master (Exact Expiries & Lot Sizes) load ho rahi hai..."):
             loaded_fno = fno_master(state.token)
             if not loaded_fno.empty:
                 state.fno_master = loaded_fno
@@ -260,7 +240,12 @@ def display_chart(df):
 
 
 def style_ranking_table(df):
-    """Bullish (CE) = Green, Bearish (PE) = Red, transparency scaled 0%->100% by Score %."""
+    """
+    Color rows based on Direction & Score %:
+    - Bullish (CE): Green rgba(0, 200, 83, alpha)
+    - Bearish (PE): Red rgba(255, 59, 48, alpha)
+    Alpha = Score % / 100 (100% = solid, 0% = transparent)
+    """
     def row_style(row):
         direction = str(row.get("Direction", ""))
         prob = float(row.get("Score %", 0) or 0)
@@ -283,16 +268,16 @@ def style_ranking_table(df):
 
 def display_action_card(symbol, code, direction, blast_info, best, chain_df, capital, err_msg=None):
     if not best:
-        st.warning(f"⚠️ {symbol} ka LIVE Option Chain verify nahi hua: {err_msg or 'No live data'}")
+        st.warning(f"⚠️ {symbol} ka LIVE Option Chain / Exact Lot Size verify nahi hua ({err_msg or 'No live data'}).")
         return
 
     tier = blast_info.get("tier", "ACTIVE") if blast_info else "ACTIVE"
     conf = blast_info.get("hybrid_score_pct", 0.0) if blast_info else 0.0
 
     if direction == "Bullish":
-        st.success(f"🟢 **BUY CALL ({tier}) — {symbol} {best['Strike']} ({best['Expiry']})** | Confidence: **{conf:.1f}%**")
+        st.success(f"🟢 **BUY SIGNAL ({tier}) — {symbol} {best['Strike']} ({best['Expiry']})** | Confidence: **{conf:.1f}%**")
     else:
-        st.error(f"🔴 **BUY PUT ({tier}) — {symbol} {best['Strike']} ({best['Expiry']})** | Confidence: **{conf:.1f}%**")
+        st.error(f"🔴 **BUY PUT SIGNAL ({tier}) — {symbol} {best['Strike']} ({best['Expiry']})** | Confidence: **{conf:.1f}%**")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Option Strike", best["Strike"], f"Delta {best['Est. Delta']:.2f}")
@@ -343,8 +328,9 @@ def display_action_card(symbol, code, direction, blast_info, best, chain_df, cap
             st.success(f"Paper Trade saved: {best['TradingSymbol']} @ ₹{best['Entry (₹)']:.2f} (Lot {best['Lot Size']}).")
     with b_col2:
         cap_txt = "✅ Yes" if best["FitsCapital"] else f"⚠️ Needs ₹{best['1 Lot Cost (₹)']:,.0f}"
+        oi_chg_str = f" (Chg: {best.get('OI Chg', 0):+,})" if "OI Chg" in best else ""
         st.caption(
-            f"OI: **{best['OI']:,}** (Chg: {best.get('OI Chg', 0):+,}) | Vol: **{best['Volume']:,}** | IV: **{best['IV']}%** | "
+            f"OI: **{best['OI']:,}**{oi_chg_str} | Vol: **{best['Volume']:,}** | IV: **{best['IV']}%** | "
             f"Capital Fit: {cap_txt}"
         )
 
@@ -371,11 +357,12 @@ def display_action_card(symbol, code, direction, blast_info, best, chain_df, cap
 
     if chain_df is not None and not chain_df.empty:
         with st.expander("Full LIVE Option Chain Strikes (INDstocks API)"):
-            display_cols = [
+            wanted_cols = [
                 "Strike", "Live LTP (₹)", "Est. Delta", "Lot Size",
                 "1 Lot Cost (₹)", "Stop Loss (₹)", "Target 1 (₹)", "Target 2 (₹)",
                 "Volume", "OI", "OI Chg", "IV",
             ]
+            display_cols = [c for c in wanted_cols if c in chain_df.columns]
             st.dataframe(chain_df[display_cols], hide_index=True, use_container_width=True)
 
 
@@ -427,18 +414,33 @@ def evaluate_pending():
     return count, failed
 
 
+def _safe_fetch_full_quotes(token, codes):
+    """Uses api_client.fetch_full_quotes_batch if present, else calls /market/quotes/full directly."""
+    fn = getattr(api_client, "fetch_full_quotes_batch", None)
+    if callable(fn):
+        return fn(token, codes)
+    results = {}
+    for i in range(0, len(codes), 250):
+        chunk = [c for c in codes[i:i + 250] if c]
+        if not chunk:
+            continue
+        resp = api_client.request_data(token, "/market/quotes/full", {"scrip-codes": ",".join(chunk)})
+        payload = resp.json()
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            for code in chunk:
+                item = data.get(code)
+                if isinstance(item, dict):
+                    results[code] = item
+    return results
+
+
 def scan_all_fno_live(capital):
     """
-    SUPER-FAST OFFICIAL INDSTOCKS 200+ F&O SCANNER:
-    Step 1 (1 SINGLE API CALL, <1 sec!):
-        Calls official GET /market/quotes/full for ALL 200+ NSE F&O stocks at once!
-        Gets live_price, open, high, low, prev_close, volume, day % change, and sector for ALL 200+ stocks
-        with ZERO rate-limit (429) risk!
-    Step 2 (Top 16 active non-exhausted movers):
-        Fetches 5-min intraday candles + Daily candles (batched 5/call, respectful 5 req/sec pacing)
-        + Official GET /market/option-chain (with real `previous_oi` OI change + exact `LOT_UNITS` / Search API lot_size!).
-    Step 3:
-        Saves ALL top verified signals to `scan_signals` memory table and returns Top 8 ranked setups!
+    FAST OFFICIAL INDSTOCKS 200+ F&O SCANNER:
+    1) Fetches live full quotes for ALL 200+ NSE F&O stocks in 1 fast API call (ZERO 429 rate-limit).
+    2) On Top 16 active non-exhausted movers, fetches 5-min + Daily candles + Official Live Option Chain.
+    3) Applies 100% Percentage-Normalized Momentum Blast + Trap Filter + Exact Expiry Lot Size.
     """
     nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
     fno_syms = get_fno_option_symbols(fno_df)
@@ -455,10 +457,9 @@ def scan_all_fno_live(capital):
     codes = candidates["CODE"].tolist()
     code_to_row = {row["CODE"]: row for _, row in candidates.iterrows()}
 
-    progress = st.progress(0.08, text=f"Step 1/3: 1-Click Live Full Quotes fetching for all {len(codes)} NSE F&O stocks...")
+    progress = st.progress(0.10, text=f"Step 1/3: Live Full Quotes fetching for all {len(codes)} NSE F&O stocks...")
 
-    # STEP 1: Official /market/quotes/full — ALL 200+ stocks in ONE fast call!
-    quotes_map = fetch_full_quotes_batch(state.token, codes)
+    quotes_map = _safe_fetch_full_quotes(state.token, codes)
     if not quotes_map:
         progress.empty()
         return [], None, {"scanned": len(codes), "reason": "Full Quotes API se live data nahi mila."}
@@ -473,7 +474,6 @@ def scan_all_fno_live(capital):
         try:
             ltp = float(q.get("live_price") or q.get("last_price") or q.get("close") or 0)
             prev_c = float(q.get("prev_close") or q.get("previous_close") or q.get("day_open") or q.get("open") or ltp)
-            day_open = float(q.get("day_open") or q.get("open") or prev_c)
             day_high = float(q.get("day_high") or q.get("high") or ltp)
             day_low = float(q.get("day_low") or q.get("low") or ltp)
             vol = float(q.get("volume") or 0)
@@ -488,12 +488,10 @@ def scan_all_fno_live(capital):
         sec = str(q.get("sector") or get_stock_sector(sym)).upper()
         sector_moves.setdefault(sec, []).append(chg_pct)
 
-        # Exhaustion Filter: skip stocks already moved > 5.5% today
         if abs(chg_pct) > 5.5:
             continue
 
-        # Score active directional movers with real volume & clean candle position
-        pos_in_range = ((ltp - day_low) / max(day_high - day_low, 1e-6))
+        pos_in_range = (ltp - day_low) / max(day_high - day_low, 1e-6)
         dir_guess = "Bullish" if chg_pct >= 0 else "Bearish"
         strength = abs(chg_pct) * 12.0 + range_pct * 4.0 + (np.log10(max(vol, 1.0)) * 3.0)
         if dir_guess == "Bullish" and pos_in_range >= 0.65:
@@ -506,12 +504,11 @@ def scan_all_fno_live(capital):
     sector_avg = {s: float(np.mean(v)) for s, v in sector_moves.items() if v}
     quote_ranked.sort(key=lambda x: x[0], reverse=True)
 
-    # STEP 2: Deep 5-Min + Daily + Official Live Option Chain on Top 16 Active F&O Movers
     top_16 = quote_ranked[:16]
     top_codes = [x[2] for x in top_16]
 
     end_dt = now()
-    progress.progress(0.30, text=f"Step 2/3: Top {len(top_codes)} Active F&O Movers ka 5-Min & Daily data load ho raha hai...")
+    progress.progress(0.32, text=f"Step 2/3: Top {len(top_codes)} Active F&O Movers ka 5-Min & Daily data load ho raha hai...")
     map_5m = fetch_batch_candles(state.token, top_codes, end_dt - timedelta(days=6), end_dt, interval="5minute", batch_size=5)
     daily_map = fetch_batch_candles(state.token, top_codes, end_dt - timedelta(days=365), end_dt, interval="1day", batch_size=5)
 
@@ -525,7 +522,7 @@ def scan_all_fno_live(capital):
         sym = stock["TRADING_SYMBOL"]
         progress.progress(
             0.45 + (i + 1) / t_len * 0.55,
-            text=f"Step 3/3: Official Option Chain, OI Change & Exact Lot Size — {sym} ({i + 1}/{t_len})...",
+            text=f"Step 3/3: Official Option Chain, Delta & Exact Lot Size — {sym} ({i + 1}/{t_len})...",
         )
 
         df_5m = map_5m.get(code)
@@ -617,10 +614,6 @@ def scan_all_fno_live(capital):
     final_list.sort(key=lambda x: (x["display_score"], x["score"]), reverse=True)
     final_list = final_list[:8]
 
-    # Save ALL top scanned signals automatically into database memory!
-    if final_list:
-        db.save_scan_signals(final_list, capital)
-
     stats = {
         "scanned": len(codes),
         "quotes_received": len(quotes_map),
@@ -633,18 +626,17 @@ def scan_all_fno_live(capital):
 
 
 # ============================================================
-# PAGE 1: DASHBOARD (EXECUTIVE RA DESK)
+# PAGE 1: DASHBOARD (EXECUTIVE RA DESK — CLEAN V7 LAYOUT)
 # ============================================================
 if page == "Dashboard (Stock Prediction)":
     st.title("MarketMind AI — Senior RA Live Desk")
-    st.caption("Official INDstocks 1-Call Full Quotes Scan (200+ F&O) • Real OI Change • Exact Exchange Lot • Pure % SL & Targets")
+    st.caption("All 200+ F&O Live Scanner • Volatility-Normalized % • Exact Expiry Lot • Pure % SL & Targets")
 
     records = db.history()
-    saved_sigs = db.list_scan_signals(500)
     completed = records[records["status"] == "EVALUATED"]
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Saved Scan Signals", len(saved_sigs))
-    k2.metric("Manual Searches", len(records))
+    k1.metric("Total Searches", len(records))
+    k2.metric("Predictions", len(records[records["direction"].notna()]))
     k3.metric("Evaluated", len(completed))
     k4.metric("Accuracy", f"{completed['correct'].astype(float).mean():.1%}" if len(completed) else "N/A")
 
@@ -692,7 +684,7 @@ if page == "Dashboard (Stock Prediction)":
                 f"All F&O Scanned: {stats.get('quotes_received', 0)}/{stats.get('scanned', 0)} | "
                 f"Active Movers: {stats.get('active_movers', 0)} | "
                 f"Option Chain Verified: {stats.get('verified_clean', 0)} | "
-                f"Capital-Fit: {stats.get('capital_fit', 0)} (Auto-Saved in Memory ✅)"
+                f"Capital-Fit: {stats.get('capital_fit', 0)}"
             )
 
         rows = []
@@ -777,13 +769,6 @@ if page == "Dashboard (Stock Prediction)":
                         daily_row=df.iloc[-1], daily_pred=result,
                         oi_summary=oi_sum, prev_oi_snap=prev_snap, sector_chg_pct=0.0,
                     )
-                    if best_opt:
-                        db.save_scan_signals([{
-                            "symbol": stock["TRADING_SYMBOL"], "direction": use_dir,
-                            "tier": blast_info.get("tier", "MANUAL"),
-                            "display_score": blast_info.get("hybrid_score_pct", result["probability"]),
-                            "best_option": best_opt,
-                        }], capital)
 
                     state.last_prediction = {
                         "result": result, "data": df, "label": selected,
@@ -805,42 +790,44 @@ if page == "Dashboard (Stock Prediction)":
 
 
 # ============================================================
-# PAGE 2: SAVED SIGNALS & SEARCH HISTORY (MEMORY BANK)
+# PAGE 2: 1-WEEK REAL STRATEGY BACKTEST LAB
 # ============================================================
-elif page == "Saved Signals & History":
-    st.title("🗄️ Saved Signals & Search History (Memory)")
+elif page == "1-Week Strategy Backtest Lab":
+    st.title("🧪 1-Week Live Strategy Backtest Comparator")
+    st.caption("Pichhle 7 din ke REAL INDstocks 5-minute aur daily data par Volatility-Normalized % strategies ka test.")
 
-    tab1, tab2 = st.tabs(["🔥 Auto-Saved Scan Signals", "🔍 Manual Search History"])
-    with tab1:
-        sigs = db.list_scan_signals(500)
-        if sigs.empty:
-            st.info("Abhi koi saved scan signal nahi hai. Dashboard par scan chalayein.")
+    test_count = st.slider("Kitne top liquid F&O stocks par 1-week backtest chalana hai?", 5, 25, 12)
+    if st.button("▶️ Run Real 1-Week Backtest (INDstocks Live 5m Data)", type="primary", use_container_width=True):
+        nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
+        sample_df = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)].head(test_count)
+
+        stock_5m_map = {}
+        stock_daily_map = {}
+        prog = st.progress(0, text="Pichhle 7 din ka 5-minute data fetch ho raha hai...")
+        total = max(1, len(sample_df))
+        for idx, (_, row) in enumerate(sample_df.iterrows()):
+            sym = row["TRADING_SYMBOL"]
+            prog.progress((idx + 1) / total, text=f"Fetching 1-week 5m & daily data: {sym} ({idx + 1}/{total})...")
+            try:
+                d_df = historical_data(state.token, row["CODE"])
+                d_df = add_indicators(d_df)
+                d_pred = predict(d_df)
+                stock_daily_map[sym] = d_pred
+                m5_df = fetch_intraday_5m_candles(state.token, row["CODE"], days=8)
+                if not m5_df.empty:
+                    stock_5m_map[sym] = m5_df
+            except Exception:
+                continue
+        prog.empty()
+
+        summary_df, trades_df = backtest_strategies_last_week(stock_5m_map, stock_daily_map)
+        if summary_df.empty:
+            st.warning("Is 1-week window mein enough 5-minute data ya signals nahi mile.")
         else:
-            q_sym = st.text_input("Filter Signal by Stock").strip()
-            if q_sym:
-                sigs = sigs[sigs["symbol"].str.contains(q_sym, case=False, regex=False, na=False)]
-            st.dataframe(sigs, hide_index=True, use_container_width=True)
-            st.download_button(
-                "Download All Saved Signals CSV",
-                sigs.to_csv(index=False).encode("utf-8-sig"),
-                file_name="marketmind_saved_signals.csv",
-                mime="text/csv",
-            )
-    with tab2:
-        records = db.history()
-        if records.empty:
-            st.info("Abhi koi search record nahi hai.")
-        else:
-            query = st.text_input("Stock filter").strip()
-            if query:
-                records = records[records["symbol"].str.contains(query, case=False, regex=False, na=False)]
-            st.dataframe(records.drop(columns=["snapshot"]), hide_index=True, use_container_width=True)
-            st.download_button(
-                "Download Search History CSV",
-                records.to_csv(index=False).encode("utf-8-sig"),
-                file_name="marketmind_history.csv",
-                mime="text/csv",
-            )
+            st.subheader("📊 1-Week Real Data Comparison Table")
+            st.dataframe(summary_df, hide_index=True, use_container_width=True)
+            with st.expander("All Individual 1-Week Backtest Signals"):
+                st.dataframe(trades_df, hide_index=True, use_container_width=True)
 
 
 # ============================================================
@@ -897,44 +884,24 @@ elif page == "Paper Trade Lab (Zero Risk)":
 
 
 # ============================================================
-# PAGE 4: 1-WEEK REAL STRATEGY BACKTEST LAB
+# PAGE 4: SEARCH HISTORY
 # ============================================================
-elif page == "1-Week Strategy Backtest Lab":
-    st.title("🧪 1-Week Live Strategy Backtest Comparator")
-    st.caption("Pichhle 7 din ke REAL INDstocks 5-minute aur daily data par Volatility-Normalized % strategies ka test.")
-
-    test_count = st.slider("Kitne top liquid F&O stocks par 1-week backtest chalana hai?", 5, 25, 12)
-    if st.button("▶️ Run Real 1-Week Backtest (INDstocks Live 5m Data)", type="primary", use_container_width=True):
-        nse_master = master[master["EXCH"] == "NSE"].drop_duplicates("TRADING_SYMBOL").copy()
-        sample_df = nse_master[nse_master["TRADING_SYMBOL"].isin(TOP_FNO_WATCHLIST)].head(test_count)
-
-        stock_5m_map = {}
-        stock_daily_map = {}
-        prog = st.progress(0, text="Pichhle 7 din ka 5-minute data fetch ho raha hai...")
-        total = max(1, len(sample_df))
-        for idx, (_, row) in enumerate(sample_df.iterrows()):
-            sym = row["TRADING_SYMBOL"]
-            prog.progress((idx + 1) / total, text=f"Fetching 1-week 5m & daily data: {sym} ({idx + 1}/{total})...")
-            try:
-                d_df = historical_data(state.token, row["CODE"])
-                d_df = add_indicators(d_df)
-                d_pred = predict(d_df)
-                stock_daily_map[sym] = d_pred
-                m5_df = fetch_intraday_5m_candles(state.token, row["CODE"], days=8)
-                if not m5_df.empty:
-                    stock_5m_map[sym] = m5_df
-            except Exception:
-                continue
-        prog.empty()
-
-        summary_df, trades_df = backtest_strategies_last_week(stock_5m_map, stock_daily_map)
-        if summary_df.empty:
-            st.warning("Is 1-week window mein enough 5-minute data ya signals nahi mile.")
-        else:
-            st.subheader("📊 1-Week Real Data Comparison Table")
-            st.dataframe(summary_df, hide_index=True, use_container_width=True)
-            with st.expander("All Individual 1-Week Backtest Signals"):
-                st.dataframe(trades_df, hide_index=True, use_container_width=True)
+elif page == "Search History":
+    st.title("Search History")
+    records = db.history()
+    if records.empty:
+        st.info("Abhi koi search record nahi hai.")
+    else:
+        query = st.text_input("Stock filter").strip()
+        if query:
+            records = records[records["symbol"].str.contains(query, case=False, regex=False, na=False)]
+        st.dataframe(records.drop(columns=["snapshot"]), hide_index=True, use_container_width=True)
+        st.download_button(
+            "Download Search History CSV",
+            records.to_csv(index=False).encode("utf-8-sig"),
+            file_name="marketmind_history.csv",
+            mime="text/csv",
+        )
 
 
 # ============================================================

@@ -86,6 +86,46 @@ def initialize():
             )
         """)
 
+        con.execute(f"""
+            CREATE TABLE IF NOT EXISTS paper_trades (
+                id {primary_key},
+                created_at TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                contract_symbol TEXT NOT NULL,
+                contract_code TEXT,
+                expiry TEXT,
+                direction TEXT NOT NULL,
+                strike TEXT NOT NULL,
+                lot_size INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                stop_loss REAL NOT NULL,
+                target1 REAL NOT NULL,
+                target2 REAL,
+                exit_price REAL,
+                status TEXT NOT NULL,
+                pnl_rupees REAL,
+                notes TEXT
+            )
+        """)
+
+        con.execute(f"""
+            CREATE TABLE IF NOT EXISTS oi_snapshots (
+                id {primary_key},
+                captured_at TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                expiry TEXT NOT NULL,
+                spot REAL,
+                total_ce_oi REAL,
+                total_pe_oi REAL,
+                atm_ce_oi REAL,
+                atm_pe_oi REAL,
+                atm_ce_iv REAL,
+                atm_pe_iv REAL
+            )
+        """)
+
+
+
 
 def start_search(stock, capital):
     values = (
@@ -356,3 +396,136 @@ def evaluate(code, df):
                     record_id,
                 ),
             )
+
+
+def add_paper_trade(symbol, contract_symbol, contract_code, expiry, direction, strike, lot_size, entry, sl, t1, t2, notes=""):
+    with connection() as con:
+        cur = con.execute(
+            sql("""
+                INSERT INTO paper_trades (
+                    created_at, symbol, contract_symbol, contract_code, expiry,
+                    direction, strike, lot_size, entry_price, stop_loss,
+                    target1, target2, status, pnl_rupees, notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
+            """),
+            (
+                datetime.now(IST).isoformat(timespec="seconds"),
+                symbol,
+                contract_symbol,
+                contract_code or "",
+                expiry or "",
+                direction,
+                strike,
+                int(lot_size),
+                float(entry),
+                float(sl),
+                float(t1),
+                float(t2) if t2 is not None else None,
+                "OPEN",
+                0.0,
+                notes,
+            ),
+        )
+        return cur.fetchone()[0]
+
+
+def list_paper_trades():
+    with connection() as con:
+        cur = con.execute("SELECT * FROM paper_trades ORDER BY id DESC")
+        fields = [column[0] for column in cur.description]
+        return pd.DataFrame(cur.fetchall(), columns=fields)
+
+
+def close_paper_trade(trade_id, exit_price):
+    with connection() as con:
+        row = con.execute(
+            sql("SELECT entry_price, lot_size FROM paper_trades WHERE id = ?"),
+            (int(trade_id),),
+        ).fetchone()
+        if not row:
+            return
+        entry, lot = float(row[0]), int(row[1])
+        pnl = round((float(exit_price) - entry) * lot, 2)
+        status = "PROFIT" if pnl > 0 else ("LOSS" if pnl < 0 else "BREAKEVEN")
+        con.execute(
+            sql("""
+                UPDATE paper_trades
+                SET exit_price = ?, status = ?, pnl_rupees = ?
+                WHERE id = ?
+            """),
+            (float(exit_price), status, pnl, int(trade_id)),
+        )
+
+
+def save_oi_snapshot(symbol, expiry, spot, total_ce_oi, total_pe_oi, atm_ce_oi, atm_pe_oi, atm_ce_iv, atm_pe_iv):
+    """Store live option chain OI & IV snapshot for real 15-min intraday OI change & unwinding detection."""
+    try:
+        with connection() as con:
+            con.execute(
+                sql("""
+                    INSERT INTO oi_snapshots (
+                        captured_at, symbol, expiry, spot,
+                        total_ce_oi, total_pe_oi, atm_ce_oi, atm_pe_oi, atm_ce_iv, atm_pe_iv
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """),
+                (
+                    datetime.now(IST).isoformat(timespec="seconds"),
+                    symbol.upper(),
+                    str(expiry or ""),
+                    float(spot or 0),
+                    float(total_ce_oi or 0),
+                    float(total_pe_oi or 0),
+                    float(atm_ce_oi or 0),
+                    float(atm_pe_oi or 0),
+                    float(atm_ce_iv or 0),
+                    float(atm_pe_iv or 0),
+                ),
+            )
+    except Exception:
+        pass
+
+
+def get_previous_oi_snapshot(symbol, expiry, min_age_minutes=5, max_age_minutes=90):
+    """Fetch a previous same-day OI snapshot (ideally ~15 min earlier) for real OI change & unwinding."""
+    try:
+        now_dt = datetime.now(IST)
+        today_prefix = now_dt.date().isoformat()
+        with connection() as con:
+            rows = con.execute(
+                sql("""
+                    SELECT captured_at, spot, total_ce_oi, total_pe_oi,
+                           atm_ce_oi, atm_pe_oi, atm_ce_iv, atm_pe_iv
+                    FROM oi_snapshots
+                    WHERE symbol = ? AND expiry = ? AND captured_at LIKE ?
+                    ORDER BY id DESC
+                    LIMIT 25
+                """),
+                (symbol.upper(), str(expiry or ""), today_prefix + "%"),
+            ).fetchall()
+
+        best = None
+        for r in rows:
+            ts = datetime.fromisoformat(r[0])
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=IST)
+            age_min = (now_dt - ts).total_seconds() / 60.0
+            if min_age_minutes <= age_min <= max_age_minutes:
+                best = {
+                    "captured_at": r[0],
+                    "age_min": round(age_min, 1),
+                    "spot": float(r[1] or 0),
+                    "total_ce_oi": float(r[2] or 0),
+                    "total_pe_oi": float(r[3] or 0),
+                    "atm_ce_oi": float(r[4] or 0),
+                    "atm_pe_oi": float(r[5] or 0),
+                    "atm_ce_iv": float(r[6] or 0),
+                    "atm_pe_iv": float(r[7] or 0),
+                }
+                if age_min >= 12:
+                    return best
+        return best
+    except Exception:
+        return None
